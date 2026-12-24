@@ -1,0 +1,6 @@
+{
+  "name": "Mystic Forest",
+  "description": "An interactive 3D isometric diorama of a snow-dusted mystic forest floating island beneath shimmering aurora borealis curtains, with glowing runes, an ancient stone portal, arched ice bridge, and ambient soundscape.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

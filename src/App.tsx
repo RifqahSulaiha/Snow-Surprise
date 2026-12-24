@@ -1,0 +1,1311 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChevronLeft,
+  Crown,
+  Crosshair,
+  Gem,
+  Lock,
+  MessageSquare,
+  Mic,
+  MicOff,
+  Pause,
+  Play,
+  Radio,
+  RotateCcw,
+  Send,
+  Shield,
+  Skull,
+  Snowflake,
+  Sparkles,
+  Users,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import {
+  EngineExternalBridge,
+  GameCanvas,
+  GameplayHudSnapshot,
+  ShowcaseSelection,
+} from './components/GameCanvas';
+import { RoomPanel } from './components/RoomPanel';
+import {
+  CAMPAIGN_CONFIG,
+  CAMPAIGN_LEVELS,
+  CAMPAIGN_WORLDS,
+  getLevelById,
+  getWorldById,
+} from './game/campaign';
+import {
+  GUARDIAN_ROSTER,
+  HERO_ROSTER,
+  HeroId,
+  getGuardianById,
+  getHeroById,
+} from './game/characters';
+import {
+  ChatMessage,
+  MultiplayerClient,
+  RoomSnapshot,
+} from './game/multiplayer';
+import {
+  CampaignSaveData,
+  getCampaignProgressPercent,
+  getWorldCompletedCount,
+  getWorldProgressPercent,
+  loadCampaignSave,
+  recordLevelCompletion,
+  saveCampaignData,
+} from './game/save';
+import { GameSfx, MysticAudioEngine } from './diorama/audio';
+
+type Screen =
+  | 'menu'
+  | 'worlds'
+  | 'levels'
+  | 'characters'
+  | 'play'
+  | 'level-complete'
+  | 'world-complete'
+  | 'campaign-victory';
+
+export default function App() {
+  const [save, setSave] = useState<CampaignSaveData>(() => loadCampaignSave());
+  const [screen, setScreen] = useState<Screen>('menu');
+  const [selectedWorldId, setSelectedWorldId] = useState<number>(1);
+  const [activeLevelId, setActiveLevelId] = useState<number>(1);
+  const [levelRunId, setLevelRunId] = useState<number>(0);
+  const [paused, setPaused] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(false);
+
+  const [showcase, setShowcase] = useState<ShowcaseSelection>({
+    kind: 'hero',
+    id: 'lyra',
+    anim: 'idle',
+  });
+  const [showcaseView, setShowcaseView] = useState<'3d' | 'sheet'>('3d');
+
+  const [hud, setHud] = useState<GameplayHudSnapshot | null>(null);
+  const audioRef = useRef<MysticAudioEngine | null>(null);
+  const bridgeRef = useRef<EngineExternalBridge | null>(null);
+  const prevRoomMemberIdsRef = useRef<Set<string>>(new Set());
+
+  // Real-time multiplayer room, chat & microphone voice state
+  const mpRef = useRef<MultiplayerClient | null>(null);
+  const [roomPanelOpen, setRoomPanelOpen] = useState(false);
+  const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
+  const [hudChatInput, setHudChatInput] = useState('');
+  const [mpConnected, setMpConnected] = useState(false);
+  const [room, setRoom] = useState<RoomSnapshot | null>(null);
+  const [selfId, setSelfId] = useState<string | null>(null);
+  const [roomError, setRoomError] = useState<string | null>(null);
+  const [chat, setChat] = useState<ChatMessage[]>([]);
+  const [playerName, setPlayerName] = useState('Explorer');
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [micMuted, setMicMuted] = useState(false);
+  const [localSpeaking, setLocalSpeaking] = useState(false);
+  const [micError, setMicError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const engine = new MysticAudioEngine();
+    audioRef.current = engine;
+    return () => {
+      engine.dispose();
+      audioRef.current = null;
+    };
+  }, []);
+
+  const playSfx = useCallback((kind: GameSfx) => {
+    audioRef.current?.playSfx(kind);
+  }, []);
+
+  const toggleSound = useCallback(() => {
+    const engine = audioRef.current;
+    if (!engine) return;
+    setSoundEnabled(engine.toggle());
+  }, []);
+
+  const updateSave = useCallback((updater: (prev: CampaignSaveData) => CampaignSaveData) => {
+    setSave((prev) => {
+      const next = updater(prev);
+      saveCampaignData(next);
+      return next;
+    });
+  }, []);
+
+  const startLevelLocal = useCallback((levelId: number, keepProgress = false) => {
+    const lvl = getLevelById(levelId);
+    if (!lvl) return;
+    if (keepProgress) {
+      bridgeRef.current?.prepareRespawnKeepProgress();
+    } else {
+      bridgeRef.current?.clearLevelProgress();
+    }
+    setActiveLevelId(levelId);
+    setSelectedWorldId(lvl.worldId);
+    setLevelRunId((r) => r + 1);
+    setPaused(false);
+    setHud(null);
+    setScreen('play');
+  }, []);
+
+  const startLevel = useCallback(
+    (levelId: number) => {
+      const lvl = getLevelById(levelId);
+      if (!lvl) return;
+      if (!room && !save.campaign.unlockedLevels.includes(levelId)) return;
+      if (room && levelId > room.maxUnlockedLevel) return;
+      if (room && selfId && room.hostId === selfId) {
+        mpRef.current?.startRoom(levelId);
+        return;
+      }
+      if (room) return;
+      startLevelLocal(levelId);
+    },
+    [room, selfId, save.campaign.unlockedLevels, startLevelLocal]
+  );
+
+  // Initialize real WebSocket MultiplayerClient once
+  useEffect(() => {
+    const client = new MultiplayerClient();
+    mpRef.current = client;
+    client.setCallbacks({
+      onConnectionChange: (c) => setMpConnected(c),
+      onRoomUpdate: (nextRoom, sid) => {
+        setRoom(nextRoom);
+        if (sid) setSelfId(sid);
+        if (!nextRoom) {
+          bridgeRef.current?.clearRemotePlayers();
+          setChat([]);
+        } else {
+          // Prune disconnected peers from 3D world
+          setRoomError(null);
+          const ids = new Set(nextRoom.members.map((m) => m.id));
+          nextRoom.members.forEach((m) => {
+            if (m.id !== sid && m.state) {
+              bridgeRef.current?.updateRemotePlayer(m.id, m.name, m.state);
+            }
+          });
+          void ids;
+        }
+      },
+      onRoomStarted: (_nextRoom, levelId) => {
+        playSfx('roomJoin');
+        setRoomPanelOpen(false);
+        startLevelLocal(levelId);
+      },
+      onRoomError: (msg) => setRoomError(msg),
+      onChatHistory: (msgs) => setChat(msgs),
+      onChatMessage: (msg) => {
+        setChat((prev) => [...prev.slice(-79), msg]);
+        if (!msg.system) playSfx('chatMsg');
+      },
+      onPlayerState: (pid, name, state) => {
+        if (pid === client.getSelfId()) return;
+        bridgeRef.current?.updateRemotePlayer(pid, name, state);
+      },
+      onPlayerShoot: (evt) => {
+        bridgeRef.current?.pushRemoteShot(evt);
+      },
+      onWorldEvent: (evt) => {
+        bridgeRef.current?.pushWorldEvent(evt);
+      },
+      onLevelRestart: (evt) => {
+        bridgeRef.current?.triggerExternalDeath(evt.victimName, evt.cause, evt.deathKind);
+        window.setTimeout(() => {
+          startLevelLocal(evt.levelId, true);
+        }, 1850);
+      },
+      onLevelComplete: (lvlId) => {
+        const lvl = getLevelById(lvlId);
+        if (!lvl) return;
+        if (lvl.id === 20) {
+          playSfx('campaignVictory');
+          setScreen('campaign-victory');
+        } else if (lvl.guardianId) {
+          playSfx('worldUnlock');
+          setScreen('world-complete');
+        } else {
+          playSfx('levelComplete');
+          setScreen('level-complete');
+        }
+      },
+      onMicStateChange: (enabled, muted, speaking, err) => {
+        setMicEnabled(enabled);
+        setMicMuted(muted);
+        setLocalSpeaking(speaking);
+        setMicError(err);
+      },
+    });
+    client.connect();
+    return () => {
+      client.dispose();
+      mpRef.current = null;
+    };
+  }, [playSfx, startLevelLocal]);
+
+  const handleLevelComplete = useCallback(
+    (collected: GameplayHudSnapshot['collectedIds']) => {
+      const lvl = getLevelById(activeLevelId);
+      if (!lvl) return;
+
+      setSave((prev) => {
+        let next = recordLevelCompletion(prev, activeLevelId);
+        next = {
+          ...next,
+          collectibles: {
+            snowflakes: Array.from(
+              new Set([...next.collectibles.snowflakes, ...collected.snowflakes])
+            ),
+            gems: Array.from(new Set([...next.collectibles.gems, ...collected.gems])),
+            stars: Array.from(new Set([...next.collectibles.stars, ...collected.stars])),
+            surprises: Array.from(
+              new Set([...next.collectibles.surprises, ...collected.surprises])
+            ),
+          },
+        };
+        saveCampaignData(next);
+        return next;
+      });
+
+      if (room) {
+        mpRef.current?.sendLevelComplete(lvl.id);
+      }
+
+      if (lvl.id === 20) {
+        playSfx('campaignVictory');
+        setScreen('campaign-victory');
+      } else if (lvl.guardianId) {
+        playSfx('worldUnlock');
+        setScreen('world-complete');
+      } else {
+        playSfx('levelComplete');
+        setScreen('level-complete');
+      }
+    },
+    [activeLevelId, playSfx, room]
+  );
+
+  const handlePlayerDied = useCallback(
+    (cause: string, deathKind: 'death-crush' | 'death-blast' | 'death-fall') => {
+      if (room) {
+        mpRef.current?.sendPlayerDied(cause, deathKind);
+      }
+    },
+    [room]
+  );
+
+  const handleHeroChange = useCallback(
+    (heroId: HeroId) => {
+      updateSave((prev) => ({
+        ...prev,
+        player: { ...prev.player, selectedHero: heroId },
+      }));
+      mpRef.current?.updateHero(heroId);
+    },
+    [updateSave]
+  );
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (e.key === 'Escape' && screen === 'play' && !roomPanelOpen) {
+        setPaused((p) => !p);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [screen, roomPanelOpen]);
+
+  const activeLevel = getLevelById(activeLevelId);
+  const selectedWorld = getWorldById(selectedWorldId);
+  const campaignPct = getCampaignProgressPercent(save);
+  const engineMode =
+    screen === 'characters'
+      ? 'showcase'
+      : screen === 'play' ||
+          screen === 'level-complete' ||
+          screen === 'world-complete' ||
+          screen === 'campaign-victory'
+        ? 'play'
+        : 'menu';
+
+  const currentHero = getHeroById(save.player.selectedHero);
+  const showcaseHero =
+    showcase.kind === 'hero' ? getHeroById(showcase.id as HeroId) : null;
+  const showcaseGuardian =
+    showcase.kind === 'guardian'
+      ? getGuardianById(showcase.id as (typeof GUARDIAN_ROSTER)[number]['id'])
+      : null;
+
+  const crystalsRestored = CAMPAIGN_WORLDS.filter(
+    (w) => save.worlds[w.key].crystalCollected
+  ).length;
+
+  const handleHudChatSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const t = hudChatInput.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, 240);
+    if (!t) return;
+    mpRef.current?.sendChat(t);
+    setHudChatInput('');
+  };
+
+  return (
+    <main className="relative h-screen w-screen overflow-hidden bg-[#050b19] text-slate-100 select-none">
+      {/* Persistent full-viewport 3D WebGL Engine */}
+      <GameCanvas
+        mode={engineMode}
+        selectedHero={save.player.selectedHero}
+        coopHero={save.player.coopHero}
+        coopEnabled={false}
+        playerName={playerName}
+        inRoom={Boolean(room)}
+        localSpeaking={localSpeaking}
+        showcase={showcase}
+        activeLevel={activeLevel}
+        paused={paused}
+        levelRunId={levelRunId}
+        bridgeRef={bridgeRef}
+        onHudUpdate={setHud}
+        onLevelComplete={handleLevelComplete}
+        onPlayerDied={handlePlayerDied}
+        onLocalState={(st) => mpRef.current?.sendPlayerState(st)}
+        onLocalShoot={(sh) => mpRef.current?.sendShoot(sh)}
+        onLocalWorldEvent={(kind, id, value) => mpRef.current?.sendWorldEvent(kind, id, value)}
+        onSfx={playSfx}
+      />
+
+      {/* Global Top Sound Toggle */}
+      {screen !== 'play' && (
+        <button
+          type="button"
+          onClick={toggleSound}
+          aria-label="Toggle sound"
+          className="fixed right-6 top-6 z-30 inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-300/40 hover:text-white"
+        >
+          {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+          <span>{soundEnabled ? 'Sound On' : 'Sound Off'}</span>
+        </button>
+      )}
+
+      {/* ======================== 1. MAIN MENU ======================== */}
+      {screen === 'menu' && (
+        <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10">
+          <div className="max-w-lg">
+            <h1 className="font-display text-4xl font-semibold tracking-wide text-white drop-shadow-[0_4px_18px_rgba(4,9,24,0.85)] sm:text-5xl">
+              Snow Surprise
+            </h1>
+            <p className="mt-2 text-sm text-cyan-100/85">
+              4 Worlds · 20 Brutal Levels · Crushing Walls · Live Multiplayer & Voice
+            </p>
+            <div className="mt-3 text-xs text-slate-300/80 tabular-nums">
+              Progress: {save.campaign.completedLevels.length} / {CAMPAIGN_CONFIG.totalLevels} levels ({campaignPct}%) · Hero: {currentHero.name} · Crystals: {crystalsRestored} / 4
+            </div>
+          </div>
+
+          <div className="pointer-events-auto flex max-w-3xl flex-wrap items-center gap-3">
+            <button
+              type="button"
+              onClick={() => startLevel(save.campaign.currentLevel)}
+              className="inline-flex items-center gap-2 rounded-xl bg-cyan-400 px-5 py-3 text-sm font-semibold text-slate-950 transition-colors hover:bg-cyan-300 whitespace-nowrap"
+            >
+              <Play className="h-4 w-4" />
+              <span>
+                {save.campaign.completedLevels.length === 0
+                  ? 'Start Campaign'
+                  : save.campaign.campaignCompleted
+                    ? 'Replay Level 20'
+                    : `Continue Level ${save.campaign.currentLevel}`}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setRoomPanelOpen(true)}
+              className={`inline-flex items-center gap-2 rounded-xl border px-4 py-3 text-sm font-medium transition-colors whitespace-nowrap ${
+                room
+                  ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                  : 'border-cyan-300/40 bg-[#0c1c3b]/95 text-cyan-100 hover:border-cyan-300'
+              }`}
+            >
+              <Radio className="h-4 w-4 text-cyan-300" />
+              <span>
+                {room
+                  ? `Room ${room.code} (${room.members.length}/${room.maxMembers})`
+                  : 'Online Rooms'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setScreen('worlds')}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300/25 bg-[#091226]/92 px-4 py-3 text-sm font-medium text-slate-100 transition-colors hover:border-cyan-300/50 hover:text-white whitespace-nowrap"
+            >
+              <Sparkles className="h-4 w-4 text-cyan-300" />
+              <span>Worlds & Levels</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setScreen('characters')}
+              className="inline-flex items-center gap-2 rounded-xl border border-slate-300/25 bg-[#091226]/92 px-4 py-3 text-sm font-medium text-slate-100 transition-colors hover:border-violet-300/50 hover:text-white whitespace-nowrap"
+            >
+              <Shield className="h-4 w-4 text-violet-300" />
+              <span>Characters & Guardians</span>
+            </button>
+
+            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-300/20 bg-[#091226]/90 px-4 py-3 text-sm font-medium text-slate-300 whitespace-nowrap">
+              <Users className="h-4 w-4 text-cyan-300/80" />
+              <span>{room ? `Room ${room.code}` : '1P Solo Only'}</span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 2. CHARACTERS & GUARDIANS 3D STUDIO ======================== */}
+      {screen === 'characters' && (
+        <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-8">
+          <div className="pointer-events-auto flex items-center justify-between gap-4 pr-28">
+            <button
+              type="button"
+              onClick={() => setScreen('menu')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 hover:border-cyan-300/40 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>Back to Menu</span>
+            </button>
+
+            <div className="flex items-center gap-4">
+              {showcase.kind === 'hero' && (
+                <div className="flex items-center gap-1 rounded-lg border border-slate-400/20 bg-[#091226]/92 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setShowcaseView('3d')}
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      showcaseView === '3d'
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    3D Model
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowcaseView('sheet')}
+                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      showcaseView === 'sheet'
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    Turnaround Sheet
+                  </button>
+                </div>
+              )}
+              <div className="hidden text-right sm:block">
+                <h2 className="font-display text-xl font-medium text-white">
+                  Characters & Guardians
+                </h2>
+                <p className="text-xs text-slate-300/80">
+                  {showcase.kind === 'hero' && showcaseView === 'sheet'
+                    ? 'Front · Side · Back · 3/4 Pose'
+                    : 'Drag to rotate 3D model'}
+                </p>
+              </div>
+            </div>
+          </div>
+
+          {showcaseHero && showcaseView === 'sheet' && (
+            <div className="pointer-events-auto my-4 flex min-h-0 flex-1 items-center justify-center rounded-2xl border border-slate-400/20 bg-[#050b19]/92 p-3 sm:p-5">
+              <img
+                src={showcaseHero.turnaroundUrl}
+                alt={`${showcaseHero.name} character turnaround reference sheet`}
+                referrerPolicy="no-referrer"
+                className="max-h-full max-w-full rounded-xl border border-slate-400/20 object-contain"
+              />
+            </div>
+          )}
+
+          <div className="pointer-events-auto mx-auto flex w-full max-w-5xl flex-col gap-3 rounded-2xl border border-slate-400/20 bg-[#091226]/94 p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-400/15 pb-3">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="mr-1.5 text-xs text-slate-400">Heroes:</span>
+                {HERO_ROSTER.map((h) => {
+                  const active = showcase.kind === 'hero' && showcase.id === h.id;
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => setShowcase({ kind: 'hero', id: h.id, anim: 'idle' })}
+                      className={`inline-flex items-center gap-2 rounded-lg py-1 pl-1 pr-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-cyan-400/25 text-cyan-100 ring-1 ring-cyan-400/50'
+                          : 'bg-[#050b18] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      <span className="relative h-7 w-7 overflow-hidden rounded-md border border-slate-400/25 bg-[#091226] shrink-0">
+                        <img
+                          src={h.turnaroundUrl}
+                          alt=""
+                          aria-hidden="true"
+                          referrerPolicy="no-referrer"
+                          className="absolute -left-[27%] -top-[18%] h-[340%] w-auto max-w-none"
+                        />
+                      </span>
+                      <span>{h.name}</span>
+                    </button>
+                  );
+                })}
+                <span className="ml-2 mr-1.5 text-xs text-slate-400">Guardians:</span>
+                {GUARDIAN_ROSTER.map((g) => {
+                  const active = showcase.kind === 'guardian' && showcase.id === g.id;
+                  return (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() => {
+                        setShowcaseView('3d');
+                        setShowcase({ kind: 'guardian', id: g.id, anim: 'idle' });
+                      }}
+                      className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                        active
+                          ? 'bg-violet-400/25 text-violet-100 ring-1 ring-violet-400/50'
+                          : 'bg-[#050b18] text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {g.name}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Expressive Animation Preview Bar */}
+              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[#050b18] p-1">
+                {(showcase.kind === 'guardian'
+                  ? (['idle', 'telegraph', 'attack', 'vulnerable'] as const)
+                  : (['idle', 'walk', 'run', 'shoot', 'jump', 'death-crush', 'death-blast', 'celebrate'] as const)
+                ).map((a) => (
+                  <button
+                    key={a}
+                    type="button"
+                    onClick={() => {
+                      if (showcaseView === 'sheet') setShowcaseView('3d');
+                      setShowcase((prev) => ({ ...prev, anim: a }));
+                    }}
+                    className={`rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      showcase.anim === a && (showcase.kind === 'guardian' || showcaseView === '3d')
+                        ? 'bg-slate-700 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {a === 'death-crush'
+                      ? 'Crush'
+                      : a === 'death-blast'
+                        ? 'Blast'
+                        : a === 'telegraph'
+                          ? 'Charge'
+                          : a.charAt(0).toUpperCase() + a.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {showcaseHero && (
+              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                <div className="max-w-2xl">
+                  <div className="flex items-baseline gap-2.5">
+                    <h3 className="font-display text-lg font-medium text-white">
+                      {showcaseHero.name}
+                    </h3>
+                    <span className="text-xs text-cyan-300">{showcaseHero.title}</span>
+                    <span aria-hidden="true" className="text-slate-500">·</span>
+                    <span className="text-xs text-slate-400">{showcaseHero.role}</span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-300 leading-relaxed">
+                    {showcaseHero.description}
+                  </p>
+                  <p className="mt-1 text-xs text-cyan-100/80">
+                    Ability: {showcaseHero.abilityName} — {showcaseHero.abilitySummary}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleHeroChange(showcaseHero.id)}
+                    className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                      save.player.selectedHero === showcaseHero.id
+                        ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/40'
+                        : 'bg-cyan-400 text-slate-950 hover:bg-cyan-300'
+                    }`}
+                  >
+                    {save.player.selectedHero === showcaseHero.id
+                      ? 'Active Player 1'
+                      : 'Select as Player 1'}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {showcaseGuardian && (
+              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+                <div className="max-w-2xl">
+                  <div className="flex items-baseline gap-2.5">
+                    <h3 className="font-display text-lg font-medium text-white">
+                      {showcaseGuardian.name}
+                    </h3>
+                    <span className="text-xs text-violet-300">{showcaseGuardian.title}</span>
+                    <span aria-hidden="true" className="text-slate-500">·</span>
+                    <span className="text-xs text-slate-400 tabular-nums">
+                      Level {showcaseGuardian.levelId} · World {showcaseGuardian.worldId}
+                    </span>
+                  </div>
+                  <p className="mt-1 text-xs text-slate-300 leading-relaxed">
+                    {showcaseGuardian.description}
+                  </p>
+                  <p className="mt-1 text-xs text-cyan-100/80">
+                    Encounter: {showcaseGuardian.signatureMechanic} · Reward: {showcaseGuardian.crystalReward}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={!save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)}
+                  onClick={() => startLevel(showcaseGuardian.levelId)}
+                  className="rounded-lg bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+                >
+                  {save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)
+                    ? `Challenge Level ${showcaseGuardian.levelId}`
+                    : `Unlock at Level ${showcaseGuardian.levelId}`}
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 3. WORLD SELECTION ======================== */}
+      {screen === 'worlds' && (
+        <div className="fixed inset-0 z-20 flex flex-col justify-center bg-[#050b19]/82 p-6 sm:p-10">
+          <div className="mx-auto w-full max-w-5xl">
+            <div className="mb-6 flex items-center justify-between">
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setScreen('menu')}
+                  className="mb-2 inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  <span>Menu</span>
+                </button>
+                <h2 className="font-display text-3xl font-medium text-white">Choose a World</h2>
+                <p className="mt-1 text-xs text-slate-300/80 tabular-nums">
+                  Campaign Progress: {save.campaign.completedLevels.length} / 20 ({campaignPct}%) · {crystalsRestored} / 4 Winter Crystals restored
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {CAMPAIGN_WORLDS.map((w) => {
+                const done = getWorldCompletedCount(save, w.key);
+                const pct = getWorldProgressPercent(save, w.key);
+                const unlocked = Boolean(room) || save.campaign.unlockedLevels.includes(w.startLevel);
+                const hasCrystal = save.worlds[w.key].crystalCollected;
+
+                return (
+                  <button
+                    key={w.id}
+                    type="button"
+                    disabled={!unlocked}
+                    onClick={() => {
+                      setSelectedWorldId(w.id);
+                      setScreen('levels');
+                    }}
+                    className={`flex flex-col justify-between rounded-2xl border p-5 text-left transition-colors ${
+                      unlocked
+                        ? 'border-slate-300/20 bg-[#0b152d]/95 hover:border-cyan-300/50'
+                        : 'cursor-not-allowed border-slate-700/40 bg-[#070d1c]/80 opacity-60'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs text-slate-400 tabular-nums">
+                        <span>World {w.id}</span>
+                        <span>Levels {w.startLevel}–{w.endLevel}</span>
+                      </div>
+                      <h3 className="mt-2 font-display text-lg font-medium text-white">{w.name}</h3>
+                      <p className="mt-1.5 text-xs text-slate-300/85 leading-relaxed">
+                        {w.description}
+                      </p>
+                    </div>
+                    <div className="mt-5 border-t border-slate-400/15 pt-3 text-xs">
+                      <div className="flex items-center justify-between text-slate-300 tabular-nums">
+                        <span>{done} / 5 levels ({pct}%)</span>
+                        {hasCrystal ? (
+                          <span className="inline-flex items-center gap-1 text-cyan-300">
+                            <Gem className="h-3.5 w-3.5" />
+                            Crystal
+                          </span>
+                        ) : !unlocked ? (
+                          <Lock className="h-3.5 w-3.5 text-slate-500" />
+                        ) : (
+                          <span className="text-slate-400">{w.difficulty}</span>
+                        )}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 4. LEVEL SELECTION ======================== */}
+      {screen === 'levels' && (
+        <div className="fixed inset-0 z-20 flex flex-col justify-center bg-[#050b19]/84 p-6 sm:p-10">
+          <div className="mx-auto w-full max-w-5xl">
+            <button
+              type="button"
+              onClick={() => setScreen('worlds')}
+              className="mb-2 inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>All 4 Worlds</span>
+            </button>
+            <h2 className="font-display text-3xl font-medium text-white">
+              World {selectedWorld.id}: {selectedWorld.name}
+            </h2>
+            <p className="mt-1 text-xs text-slate-300/80 tabular-nums">
+              Levels {selectedWorld.startLevel}–{selectedWorld.endLevel} · {getWorldCompletedCount(save, selectedWorld.key)} / 5 completed
+            </p>
+
+            <div className="mt-6 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+              {CAMPAIGN_LEVELS.filter((l) => l.worldId === selectedWorld.id).map((lvl) => {
+                const unlocked = Boolean(room) || save.campaign.unlockedLevels.includes(lvl.id);
+                const completed = save.campaign.completedLevels.includes(lvl.id);
+                const isFinal = Boolean(lvl.isFinalCampaignLevel);
+                return (
+                  <button
+                    key={lvl.id}
+                    type="button"
+                    disabled={!unlocked}
+                    onClick={() => startLevel(lvl.id)}
+                    className={`flex flex-col justify-between rounded-2xl border p-4 text-left transition-colors ${
+                      isFinal
+                        ? unlocked
+                          ? 'border-violet-400/50 bg-[#171233]/95 hover:border-violet-300'
+                          : 'border-slate-700/40 bg-[#090d1e]/80 opacity-60'
+                        : unlocked
+                          ? completed
+                            ? 'border-cyan-400/40 bg-[#0c1d36]/95 hover:border-cyan-300'
+                            : 'border-slate-300/25 bg-[#0b152d]/95 hover:border-cyan-300/60'
+                          : 'cursor-not-allowed border-slate-700/40 bg-[#070d1c]/80 opacity-55'
+                    }`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between text-xs text-slate-400 tabular-nums">
+                        <span>Level {lvl.id}</span>
+                        {lvl.guardianId && (
+                          <Crown
+                            className={`h-3.5 w-3.5 ${isFinal ? 'text-violet-300' : 'text-amber-300'}`}
+                          />
+                        )}
+                      </div>
+                      <h3 className="mt-2 font-display text-base font-medium text-white leading-snug">
+                        {lvl.name}
+                      </h3>
+                      <p className="mt-2 text-xs text-slate-300/80 leading-relaxed">
+                        {lvl.objectiveSummary}
+                      </p>
+                    </div>
+                    <div className="mt-4 border-t border-slate-400/15 pt-2.5 text-xs">
+                      {!unlocked ? (
+                        <span className="inline-flex items-center gap-1 text-slate-500">
+                          <Lock className="h-3 w-3" />
+                          Locked
+                        </span>
+                      ) : completed ? (
+                        <span className="text-cyan-300">Completed · Replay</span>
+                      ) : isFinal ? (
+                        <span className="text-violet-300">Final Guardian</span>
+                      ) : (
+                        <span className="text-slate-200">Play Level</span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 5. GAMEPLAY HUD ======================== */}
+      {screen === 'play' && activeLevel && (
+        <>
+          <div className="pointer-events-none fixed left-5 right-5 top-5 z-20 flex flex-wrap items-start justify-between gap-4">
+            {/* Level & Objective Readout */}
+            <div className="rounded-xl border border-slate-400/20 bg-[#091226]/90 px-4 py-2.5">
+              <div className="flex items-baseline gap-2">
+                <span className="font-display text-sm font-medium text-white">
+                  Lv {activeLevel.id}: {activeLevel.name}
+                </span>
+                <span aria-hidden="true" className="text-slate-500">·</span>
+                <span className="text-xs text-cyan-200">
+                  {getWorldById(activeLevel.worldId).name}
+                </span>
+              </div>
+              {hud && (
+                <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-300 tabular-nums">
+                  {hud.inSafeZone && (
+                    <span className="font-medium text-emerald-300">Safe Start Zone</span>
+                  )}
+                  {hud.switchesTotal > 0 && (
+                    <span className={hud.switchesDone >= hud.switchesTotal ? 'text-emerald-300' : ''}>
+                      Switches {hud.switchesDone}/{hud.switchesTotal}
+                    </span>
+                  )}
+                  {hud.targetsTotal > 0 && (
+                    <span
+                      className={`inline-flex items-center gap-1 ${
+                        hud.targetsDone >= hud.targetsTotal ? 'text-emerald-300' : 'text-pink-300'
+                      }`}
+                    >
+                      <Crosshair className="h-3 w-3" />
+                      Targets {hud.targetsDone}/{hud.targetsTotal}
+                    </span>
+                  )}
+                  {hud.fragmentsTotal > 0 && (
+                    <span className={hud.fragmentsDone >= hud.fragmentsTotal ? 'text-emerald-300' : ''}>
+                      Fragments {hud.fragmentsDone}/{hud.fragmentsTotal}
+                    </span>
+                  )}
+                  {hud.blocksTotal > 0 && (
+                    <span className={hud.blocksDone >= hud.blocksTotal ? 'text-emerald-300' : ''}>
+                      Blocks {Math.min(hud.blocksDone, hud.blocksTotal)}/{hud.blocksTotal}
+                    </span>
+                  )}
+                  {hud.hasTeamBridge && (
+                    <span className={hud.bridgeOpen ? 'text-emerald-300' : 'text-sky-300'}>
+                      Bridge: {hud.bridgeOpen ? 'Extended' : 'Hold Plate'}
+                    </span>
+                  )}
+                  {hud.hasDoorButton && (
+                    <span className={hud.doorOpen ? 'text-emerald-300' : 'text-amber-300'}>
+                      Door: {hud.doorOpen ? 'Held Open' : 'Hold Button'}
+                    </span>
+                  )}
+                  <span className="inline-flex items-center gap-1 text-cyan-200">
+                    <Snowflake className="h-3 w-3" />
+                    {hud.snowflakesCollected}
+                  </span>
+                  {hud.exitUnlocked && hud.doorOpen && (
+                    <span className="font-medium text-cyan-300">Exit Open</span>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Guardian Boss Bar */}
+            {hud?.boss && (
+              <div className="min-w-[260px] rounded-xl border border-violet-400/35 bg-[#110e29]/92 px-4 py-2.5 text-center">
+                <div className="flex items-center justify-between gap-4 text-xs">
+                  <span className="font-display font-medium text-white">{hud.boss.name}</span>
+                  <span className={hud.boss.shieldUp ? 'text-cyan-300' : 'text-amber-300'}>
+                    {hud.boss.stateLabel}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-800">
+                  <div
+                    className="h-full bg-cyan-400 transition-all duration-200"
+                    style={{ width: `${(hud.boss.hp / hud.boss.maxHp) * 100}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Right HUD Controls: Room, Mic, Chat, Sound, Restart, Pause */}
+            <div className="pointer-events-auto flex items-center gap-2">
+              {room && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => mpRef.current?.enableMic()}
+                    aria-label="Toggle microphone to speak"
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 text-xs font-semibold transition-colors ${
+                      !micEnabled
+                        ? 'border-cyan-400/35 bg-[#09152c]/95 text-cyan-100 hover:border-cyan-300'
+                        : micMuted
+                          ? 'border-amber-400/60 bg-amber-950/85 text-amber-200'
+                          : localSpeaking
+                            ? 'border-emerald-300 bg-emerald-400 text-slate-950 shadow-[0_0_16px_rgba(52,211,153,0.55)]'
+                            : 'border-cyan-300 bg-cyan-400 text-slate-950'
+                    }`}
+                  >
+                    {micEnabled && !micMuted ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
+                    <span>
+                      {!micEnabled ? 'Mic' : micMuted ? 'Muted' : localSpeaking ? 'Speaking' : 'Live'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      mpRef.current?.resumeAudioPlayback();
+                      setChatDrawerOpen((c) => !c);
+                    }}
+                    aria-label="Toggle room chat"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/25 bg-[#091226]/90 px-2.5 py-2 text-xs font-medium text-slate-100 hover:border-cyan-300/50 hover:text-white"
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 text-cyan-300" />
+                    <span>Chat {chat.length > 0 ? `(${chat.length})` : ''}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoomPanelOpen(true)}
+                    className="rounded-lg border border-emerald-400/35 bg-[#091d2b]/90 px-2.5 py-2 text-xs font-medium text-emerald-200 hover:text-white"
+                  >
+                    {room.code} ({room.members.length}/{room.maxMembers})
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={toggleSound}
+                aria-label="Toggle sound"
+                className="rounded-lg border border-slate-400/20 bg-[#091226]/90 p-2 text-slate-200 hover:text-white"
+              >
+                {soundEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => startLevel(activeLevel.id)}
+                aria-label="Restart level"
+                className="rounded-lg border border-slate-400/20 bg-[#091226]/90 p-2 text-slate-200 hover:text-white"
+              >
+                <RotateCcw className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaused((p) => !p)}
+                aria-label="Pause"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 hover:text-white"
+              >
+                <Pause className="h-3.5 w-3.5" />
+                <span>Pause</span>
+              </button>
+            </div>
+          </div>
+
+          {/* In-Game Collapsible Chat Drawer */}
+          {room && chatDrawerOpen && (
+            <div className="pointer-events-auto fixed bottom-20 right-5 z-20 flex h-64 w-72 flex-col overflow-hidden rounded-xl border border-slate-400/25 bg-[#091226]/95">
+              <div className="flex items-center justify-between border-b border-slate-400/15 px-3 py-2 text-xs font-medium text-cyan-200">
+                <span>Squad Chat · {room.code}</span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => mpRef.current?.enableMic()}
+                    aria-label="Toggle microphone inside chat"
+                    className={`rounded-full p-1 transition-colors ${
+                      micEnabled && !micMuted
+                        ? 'bg-cyan-400 text-slate-950'
+                        : 'bg-slate-800 text-slate-200 hover:text-white'
+                    }`}
+                  >
+                    {micEnabled && !micMuted ? <Mic className="h-3 w-3" /> : <MicOff className="h-3 w-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setChatDrawerOpen(false)}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    Hide
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 space-y-1.5 overflow-y-auto p-3 text-xs">
+                {chat.map((msg) => {
+                  const hero = getHeroById(msg.heroId);
+                  return (
+                    <div key={msg.id} className={msg.system ? 'italic text-slate-400' : 'text-slate-100'}>
+                      {!msg.system && (
+                        <span className="mr-1 font-semibold" style={{ color: hero.accent }}>
+                          {msg.senderName}:
+                        </span>
+                      )}
+                      <span className="break-words">{msg.text}</span>
+                    </div>
+                  );
+                })}
+              </div>
+              <form onSubmit={handleHudChatSubmit} className="flex gap-1.5 border-t border-slate-400/15 p-2">
+                <input
+                  type="text"
+                  maxLength={240}
+                  value={hudChatInput}
+                  onChange={(e) => setHudChatInput(e.target.value)}
+                  placeholder="Message squad..."
+                  className="flex-1 rounded-md border border-slate-500/30 bg-[#050b18] px-2.5 py-1.5 text-xs text-white outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  aria-label="Send"
+                  className="rounded-md bg-cyan-400 px-2.5 py-1.5 text-slate-950 hover:bg-cyan-300"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            </div>
+          )}
+
+          {/* Brutal Dreadful Death / Team Wipe Full Restart Overlay */}
+          {hud?.deathState && (
+            <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center bg-[#2a060b]/72 p-6">
+              <div className="max-w-lg rounded-2xl border border-rose-500/60 bg-[#170408]/95 px-8 py-7 text-center shadow-[0_0_60px_rgba(225,29,72,0.45)]">
+                <Skull className="mx-auto h-11 w-11 text-rose-500" />
+                <p className="mt-2 text-xs font-semibold uppercase tracking-[0.22em] text-rose-300">
+                  {hud.deathState.victimName} Perished
+                </p>
+                <h2 className="mt-1 font-display text-2xl font-bold tracking-wide text-white sm:text-3xl">
+                  {hud.deathState.cause}
+                </h2>
+                <p className="mt-3 text-xs text-rose-100/80">
+                  Respawning Level {activeLevel.id} at Safe Start — completed tasks stay saved...
+                </p>
+              </div>
+            </div>
+          )}
+
+          {/* Center Event Banner & Bottom Controls */}
+          <div className="pointer-events-none fixed bottom-5 left-1/2 z-20 flex -translate-x-1/2 flex-col items-center gap-2 text-center">
+            {hud?.bannerText && !hud?.deathState && (
+              <div className="rounded-xl border border-cyan-300/35 bg-[#09152e]/94 px-4 py-2 text-xs font-medium text-cyan-100">
+                {hud.bannerText}
+              </div>
+            )}
+            {hud?.promptText && !hud?.deathState && (
+              <div className="rounded-lg border border-amber-300/45 bg-[#1b1620]/94 px-4 py-1.5 text-xs font-semibold text-amber-200">
+                {hud.promptText}
+              </div>
+            )}
+            <div className="rounded-lg bg-[#050b18]/85 px-3.5 py-1 text-xs text-slate-300/90 whitespace-nowrap">
+              WASD/Arrows Move · Shift Run · Space Jump · Click or F Shoot · E Interact
+            </div>
+          </div>
+
+          {/* Pause Overlay */}
+          {paused && (
+            <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#040916]/75 p-6">
+              <div className="w-full max-w-sm rounded-2xl border border-slate-400/20 bg-[#091226] p-6 text-center">
+                <h2 className="font-display text-2xl font-medium text-white">Paused</h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Level {activeLevel.id}: {activeLevel.name}
+                </p>
+                <div className="mt-5 flex flex-col gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setPaused(false)}
+                    className="rounded-xl bg-cyan-400 py-2.5 text-sm font-semibold text-slate-950 hover:bg-cyan-300"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => startLevel(activeLevel.id)}
+                    className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
+                  >
+                    Restart Level
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaused(false);
+                      setRoomPanelOpen(true);
+                    }}
+                    className="rounded-xl border border-cyan-400/30 py-2.5 text-sm text-cyan-200 hover:bg-cyan-950/60"
+                  >
+                    {room ? `Room ${room.code}` : 'Online Rooms'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaused(false);
+                      setScreen('levels');
+                    }}
+                    className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
+                  >
+                    Level Select
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaused(false);
+                      setScreen('menu');
+                    }}
+                    className="py-2 text-xs text-slate-400 hover:text-white"
+                  >
+                    Exit to Main Menu
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+
+      {/* ======================== 6. LEVEL COMPLETE ======================== */}
+      {screen === 'level-complete' && activeLevel && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#040916]/75 p-6">
+          <div className="w-full max-w-md rounded-2xl border border-cyan-400/35 bg-[#09152b] p-7 text-center">
+            <p className="text-xs text-cyan-300">Level {activeLevel.id} Complete</p>
+            <h2 className="mt-1 font-display text-2xl font-medium text-white">
+              {activeLevel.name}
+            </h2>
+            <p className="mt-2 text-xs text-slate-300 tabular-nums">
+              Campaign Progress: {save.campaign.completedLevels.length} / 20 ({campaignPct}%)
+            </p>
+            <div className="mt-6 flex flex-col gap-2.5">
+              {activeLevel.id < 20 && (
+                <button
+                  type="button"
+                  onClick={() => startLevel(activeLevel.id + 1)}
+                  className="rounded-xl bg-cyan-400 py-2.5 text-sm font-semibold text-slate-950 hover:bg-cyan-300"
+                >
+                  Next Level ({activeLevel.id + 1})
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => startLevel(activeLevel.id)}
+                className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
+              >
+                Replay Level
+              </button>
+              <button
+                type="button"
+                onClick={() => setScreen('worlds')}
+                className="py-2 text-xs text-slate-400 hover:text-white"
+              >
+                World Select
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 7. WORLD COMPLETE ======================== */}
+      {screen === 'world-complete' && activeLevel && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#040916]/80 p-6">
+          <div className="w-full max-w-md rounded-2xl border border-cyan-300/45 bg-[#0c1b36] p-7 text-center">
+            <Gem className="mx-auto h-9 w-9 text-cyan-300" />
+            <p className="mt-2 text-xs text-cyan-300">
+              World {activeLevel.worldId} Cleared · Guardian Defeated
+            </p>
+            <h2 className="mt-1 font-display text-2xl font-medium text-white">
+              {getWorldById(activeLevel.worldId).crystalName} Restored
+            </h2>
+            <p className="mt-2 text-xs text-slate-300">
+              World {activeLevel.worldId + 1}: {getWorldById(activeLevel.worldId + 1).name} is now unlocked.
+            </p>
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={() => startLevel(activeLevel.id + 1)}
+                className="rounded-xl bg-cyan-400 py-2.5 text-sm font-semibold text-slate-950 hover:bg-cyan-300"
+              >
+                Enter World {activeLevel.worldId + 1} (Level {activeLevel.id + 1})
+              </button>
+              <button
+                type="button"
+                onClick={() => setScreen('worlds')}
+                className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
+              >
+                View All Worlds
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== 8. FINAL CAMPAIGN VICTORY ======================== */}
+      {screen === 'campaign-victory' && (
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-[#040916]/82 p-6">
+          <div className="w-full max-w-lg rounded-2xl border border-violet-300/50 bg-[#141132] p-8 text-center">
+            <Crown className="mx-auto h-10 w-10 text-amber-300" />
+            <p className="mt-2 text-xs text-violet-200">
+              Campaign Complete · 20 / 20 Levels · 100%
+            </p>
+            <h2 className="mt-1 font-display text-3xl font-semibold text-white">
+              Winter Kingdom Restored
+            </h2>
+            <p className="mt-3 text-sm text-slate-200/90 leading-relaxed">
+              The Eternal Frost Spirit has yielded, and all four Winter Crystals now shine in harmony across Enchanted Meadow, Crystal Caverns, Ancient Ruins, and Mystic Forest.
+            </p>
+            <div className="mt-5 flex justify-center gap-4 text-xs text-cyan-200 tabular-nums">
+              <span>4 / 4 Crystals</span>
+              <span aria-hidden="true">·</span>
+              <span>{save.collectibles.snowflakes.length} Snowflakes</span>
+              <span aria-hidden="true">·</span>
+              <span>{save.collectibles.stars.length} Stars</span>
+            </div>
+            <div className="mt-6 flex flex-wrap justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => setScreen('worlds')}
+                className="rounded-xl bg-cyan-400 px-5 py-2.5 text-sm font-semibold text-slate-950 hover:bg-cyan-300"
+              >
+                Replay Any World
+              </button>
+              <button
+                type="button"
+                onClick={() => setScreen('characters')}
+                className="rounded-xl border border-violet-300/40 px-5 py-2.5 text-sm text-violet-100 hover:bg-violet-500/20"
+              >
+                View Characters & Guardians
+              </button>
+              <button
+                type="button"
+                onClick={() => setScreen('menu')}
+                className="px-4 py-2.5 text-xs text-slate-300 hover:text-white"
+              >
+                Main Menu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ======================== ONLINE MULTIPLAYER ROOM MODAL ======================== */}
+      <RoomPanel
+        open={roomPanelOpen}
+        onClose={() => setRoomPanelOpen(false)}
+        connected={mpConnected}
+        room={room}
+        selfId={selfId}
+        playerName={playerName}
+        onPlayerNameChange={setPlayerName}
+        selectedHero={save.player.selectedHero}
+        onHeroChange={handleHeroChange}
+        defaultLevelId={activeLevelId}
+        error={roomError}
+        onCreateRoom={(params) => mpRef.current?.createRoom(params)}
+        onJoinRoom={(code) =>
+          mpRef.current?.joinRoom({
+            roomCode: code,
+            name: playerName.trim() || 'Explorer',
+            heroId: save.player.selectedHero,
+          })
+        }
+        onLeaveRoom={() => mpRef.current?.leaveRoom()}
+        onStartRoom={(levelId) => mpRef.current?.startRoom(levelId)}
+        onSetRoomLevel={(levelId) => mpRef.current?.setRoomLevel(levelId)}
+        chat={chat}
+        onSendChat={(text) => mpRef.current?.sendChat(text)}
+        micEnabled={micEnabled}
+        micMuted={micMuted}
+        localSpeaking={localSpeaking}
+        micError={micError}
+        onToggleMic={() => mpRef.current?.enableMic()}
+        onDisableMic={() => mpRef.current?.disableMic()}
+      />
+    </main>
+  );
+}
