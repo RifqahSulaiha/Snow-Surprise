@@ -79,7 +79,8 @@ const AURORA_FRAGMENT = /* glsl */ `
   }
 `;
 
-export function createAuroraRig(): AuroraRig {
+export function createAuroraRig(options: { compact?: boolean } = {}): AuroraRig {
+  const compact = Boolean(options.compact);
   const group = new THREE.Group();
   const materials: THREE.ShaderMaterial[] = [];
   const geometries: THREE.BufferGeometry[] = [];
@@ -93,8 +94,8 @@ export function createAuroraRig(): AuroraRig {
   ];
 
   for (const s of specs) {
-    const segX = 96;
-    const segY = 12;
+    const segX = compact ? 36 : 56;
+    const segY = compact ? 6 : 8;
     const geo = new THREE.PlaneGeometry(s.width, s.height, segX, segY);
     const pos = geo.attributes.position as THREE.BufferAttribute;
 
@@ -144,16 +145,16 @@ export function createAuroraRig(): AuroraRig {
 
   // Soft midnight atmospheric glow dome behind the island summit (matches dark mountain silhouette contrast)
   const haloCanvas = document.createElement('canvas');
-  haloCanvas.width = 512;
-  haloCanvas.height = 512;
+  haloCanvas.width = 256;
+  haloCanvas.height = 256;
   const hc = haloCanvas.getContext('2d')!;
-  const hg = hc.createRadialGradient(256, 290, 24, 256, 290, 256);
+  const hg = hc.createRadialGradient(128, 145, 12, 128, 145, 128);
   hg.addColorStop(0.0, 'rgba(56, 189, 218, 0.22)');
   hg.addColorStop(0.35, 'rgba(72, 112, 224, 0.14)');
   hg.addColorStop(0.7, 'rgba(92, 60, 178, 0.06)');
   hg.addColorStop(1.0, 'rgba(6, 12, 29, 0.0)');
   hc.fillStyle = hg;
-  hc.fillRect(0, 0, 512, 512);
+  hc.fillRect(0, 0, 256, 256);
   const haloTex = new THREE.CanvasTexture(haloCanvas);
   haloTex.colorSpace = THREE.SRGBColorSpace;
   const haloMat = new THREE.SpriteMaterial({

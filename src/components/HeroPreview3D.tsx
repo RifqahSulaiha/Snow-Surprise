@@ -17,7 +17,7 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
     if (!container) return;
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
     renderer.setSize(container.clientWidth || 220, container.clientHeight || 200);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -81,13 +81,15 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
 
     const animate = () => {
       if (disposed) return;
-      const elapsed = clock.elapsedTime;
-      const rig = rigRef.current;
-      if (rig) {
-        rig.group.rotation.y = Math.sin(elapsed * 0.55) * 0.65 + elapsed * 0.32;
-        rig.update(elapsed, 'idle', 1);
+      if (!document.hidden) {
+        const elapsed = clock.elapsedTime;
+        const rig = rigRef.current;
+        if (rig) {
+          rig.group.rotation.y = Math.sin(elapsed * 0.55) * 0.65 + elapsed * 0.32;
+          rig.update(elapsed, 'idle', 1);
+        }
+        renderer.render(scene, camera);
       }
-      renderer.render(scene, camera);
       frameId = requestAnimationFrame(animate);
     };
     animate();

@@ -95,6 +95,8 @@ export interface EngineExternalBridge {
   updateRemotePlayer: (id: string, name: string, state: NonNullable<RemotePlayerSnapshot['state']>) => void;
   removeRemotePlayer: (id: string) => void;
   clearRemotePlayers: () => void;
+  setVirtualInput: (x: number, y: number, sprint?: boolean) => void;
+  triggerVirtualAction: (action: 'jump' | 'shoot' | 'interact') => void;
 }
 
 interface GameCanvasProps {
@@ -108,6 +110,7 @@ interface GameCanvasProps {
   showcase: ShowcaseSelection;
   activeLevel: LevelConfig | null;
   paused: boolean;
+  renderPaused?: boolean;
   levelRunId: number;
   bridgeRef: React.MutableRefObject<EngineExternalBridge | null>;
   onHudUpdate: (snapshot: GameplayHudSnapshot) => void;
@@ -311,6 +314,7 @@ export function GameCanvas({
   showcase,
   activeLevel,
   paused,
+  renderPaused = false,
   levelRunId,
   bridgeRef,
   onHudUpdate,
@@ -335,6 +339,7 @@ export function GameCanvas({
     showcase,
     activeLevel,
     paused,
+    renderPaused,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -355,6 +360,7 @@ export function GameCanvas({
     showcase,
     activeLevel,
     paused,
+    renderPaused,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -386,16 +392,21 @@ export function GameCanvas({
       return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
     })();
 
+    const isMobilePerf =
+      window.matchMedia('(pointer: coarse)').matches ||
+      Math.min(window.innerWidth, window.innerHeight) <= 720;
+
     const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
+      antialias: !isSoftwareGl && !isMobilePerf,
       powerPreference: 'high-performance',
     });
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.12;
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    const maxDpr = isSoftwareGl ? 1 : isMobilePerf ? 1.35 : 1.75;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.shadowMap.type = THREE.PCFShadowMap;
     renderer.setSize(container.clientWidth, container.clientHeight);
     container.appendChild(renderer.domElement);
 
@@ -435,6 +446,10 @@ export function GameCanvas({
     // Strictly lock camera above the snow ground so players can NEVER look underneath!
     controls.maxPolarAngle = Math.PI * 0.445;
     controls.minPolarAngle = Math.PI * 0.14;
+    controls.touches = {
+      ONE: THREE.TOUCH.ROTATE,
+      TWO: THREE.TOUCH.DOLLY_PAN,
+    };
     controls.update();
 
     // Lighting rig
@@ -445,7 +460,8 @@ export function GameCanvas({
     const keyLight = new THREE.DirectionalLight('#e3f2ff', 1.6);
     keyLight.position.set(14, 22, 16);
     keyLight.castShadow = !isSoftwareGl;
-    keyLight.shadow.mapSize.set(2048, 2048);
+    const shadowRes = isMobilePerf ? 1024 : 1536;
+    keyLight.shadow.mapSize.set(shadowRes, shadowRes);
     const sd = 22;
     keyLight.shadow.camera.left = -sd;
     keyLight.shadow.camera.right = sd;
@@ -492,9 +508,9 @@ export function GameCanvas({
 
     const textures = createDioramaTextures(renderer);
     const matBank = createMaterialBank(textures);
-    const aurora = createAuroraRig();
+    const aurora = createAuroraRig({ compact: isMobilePerf || isSoftwareGl });
     scene.add(aurora.group);
-    const particles = createParticleRig(textures);
+    const particles = createParticleRig(textures, { compact: isMobilePerf || isSoftwareGl });
     scene.add(particles.group);
 
     // Active mode container groups
@@ -573,6 +589,7 @@ export function GameCanvas({
     let teamBridgeOpen = false;
     let exitDoorOpen = false;
     const prevCamTarget = new THREE.Vector3();
+    const tmpCamOff = new THREE.Vector3();
     let levelFinished = false;
     let wipeActive = false;
     let wipeTimer = 0;
@@ -582,6 +599,12 @@ export function GameCanvas({
     let bannerTimer = 0;
     let lastHudEmit = 0;
     let lastNetEmit = 0;
+    let virtualMoveX = 0;
+    let virtualMoveY = 0;
+    let virtualSprint = false;
+    let virtualJumpQueued = false;
+    let virtualInteractQueued = false;
+    let virtualShootQueued = false;
     let collectedIds: GameplayHudSnapshot['collectedIds'] = {
       snowflakes: [],
       gems: [],
@@ -771,7 +794,7 @@ export function GameCanvas({
 
     const emitHud = (force = false, promptText: string | null = null) => {
       const now = performance.now();
-      if (!force && now - lastHudEmit < 85) return;
+      if (!force && now - lastHudEmit < 140) return;
       lastHudEmit = now;
       const lvl = propsRef.current.activeLevel;
       if (!lvl) return;
@@ -2152,6 +2175,16 @@ export function GameCanvas({
         }
       },
       clearRemotePlayers: clearRemotePeers,
+      setVirtualInput: (x, y, sprint = false) => {
+        virtualMoveX = Math.max(-1, Math.min(1, x));
+        virtualMoveY = Math.max(-1, Math.min(1, y));
+        virtualSprint = Boolean(sprint);
+      },
+      triggerVirtualAction: (action) => {
+        if (action === 'jump') virtualJumpQueued = true;
+        else if (action === 'interact') virtualInteractQueued = true;
+        else if (action === 'shoot') virtualShootQueued = true;
+      },
     };
 
     const syncModeScene = () => {
@@ -2239,25 +2272,50 @@ export function GameCanvas({
     const onKeyUp = (e: KeyboardEvent) => {
       keys.delete(e.code);
     };
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0 || propsRef.current.mode !== 'play' || propsRef.current.paused || wipeActive) {
-        return;
-      }
+    let touchDownPos: { x: number; y: number; t: number; id: number } | null = null;
+    const fireBoltAtClient = (clientX: number, clientY: number) => {
+      if (propsRef.current.mode !== 'play' || propsRef.current.paused || wipeActive) return;
       const p0 = players[0];
       if (!p0) return;
       const rect = renderer.domElement.getBoundingClientRect();
-      pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      pointerNdc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      pointerNdc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
       aimPlane.constant = -(p0.y + 0.9);
       raycaster.setFromCamera(pointerNdc, camera);
       if (raycaster.ray.intersectPlane(aimPlane, aimPoint)) {
         firePlayerBolt(p0, aimPoint.x - p0.x, aimPoint.z - p0.z);
       }
     };
+    const onPointerDown = (e: PointerEvent) => {
+      if (propsRef.current.mode !== 'play' || propsRef.current.paused || wipeActive) {
+        return;
+      }
+      if (e.pointerType === 'touch') {
+        touchDownPos = { x: e.clientX, y: e.clientY, t: performance.now(), id: e.pointerId };
+        return;
+      }
+      if (e.button !== 0) return;
+      fireBoltAtClient(e.clientX, e.clientY);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch' || !touchDownPos || touchDownPos.id !== e.pointerId) return;
+      const dist = Math.hypot(e.clientX - touchDownPos.x, e.clientY - touchDownPos.y);
+      const elapsedMs = performance.now() - touchDownPos.t;
+      touchDownPos = null;
+      // Only shoot on a quick tap; dragging orbits the camera cleanly without accidental shots
+      if (dist < 12 && elapsedMs < 260) {
+        fireBoltAtClient(e.clientX, e.clientY);
+      }
+    };
+    const onPointerCancel = () => {
+      touchDownPos = null;
+    };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('pointercancel', onPointerCancel);
 
     const resizeObserver = new ResizeObserver((entries) => {
       const entry = entries[0];
@@ -2774,9 +2832,14 @@ export function GameCanvas({
           if (keys.has('KeyS') || keys.has('ArrowDown')) iz += 1;
           if (keys.has('KeyA') || keys.has('ArrowLeft')) ix -= 1;
           if (keys.has('KeyD') || keys.has('ArrowRight')) ix += 1;
-          jumpTrig = justPressed.has('Space');
-          interactTrig = justPressed.has('KeyE');
-          shootTrig = justPressed.has('KeyF');
+          if (Math.abs(virtualMoveX) > 0.01) ix += virtualMoveX;
+          if (Math.abs(virtualMoveY) > 0.01) iz += virtualMoveY;
+          jumpTrig = justPressed.has('Space') || virtualJumpQueued;
+          interactTrig = justPressed.has('KeyE') || virtualInteractQueued;
+          shootTrig = justPressed.has('KeyF') || virtualShootQueued;
+          virtualJumpQueued = false;
+          virtualInteractQueued = false;
+          virtualShootQueued = false;
         } else {
           if (keys.has('KeyI')) iz -= 1;
           if (keys.has('KeyK')) iz += 1;
@@ -2791,7 +2854,8 @@ export function GameCanvas({
         const rx = ix * 0.707 + iz * 0.707;
         const rz = -ix * 0.707 + iz * 0.707;
         const inputLen = Math.hypot(rx, rz);
-        const sprinting = idx === 0 && (keys.has('ShiftLeft') || keys.has('ShiftRight'));
+        const sprinting =
+          idx === 0 && (keys.has('ShiftLeft') || keys.has('ShiftRight') || virtualSprint);
         const maxSpeed = (sprinting ? 6.2 : 4.9) * hDef.speedMult;
         const accel = pl.onIce ? 8.5 * hDef.iceGrip : 30;
         const friction = pl.onIce ? 2.1 * hDef.iceGrip : 16;
@@ -3103,10 +3167,10 @@ export function GameCanvas({
         const isTalk = idx === 0 && propsRef.current.localSpeaking;
         vm.opacity = isTalk ? 0.65 + Math.sin(elapsed * 16) * 0.25 : 0;
 
-        // Broadcast Player 1 live state to online room peers (~18Hz)
+        // Broadcast Player 1 live state to online room peers (~8Hz free-tier rate)
         if (idx === 0 && propsRef.current.inRoom) {
           const now = performance.now();
-          if (now - lastNetEmit > 55) {
+          if (now - lastNetEmit >= 125) {
             lastNetEmit = now;
             propsRef.current.onLocalState({
               x: pl.x,
@@ -3344,12 +3408,12 @@ export function GameCanvas({
           if (d > maxSpread) maxSpread = d;
         }
         const desiredDist = THREE.MathUtils.clamp(16.5 + maxSpread * 1.45, 16.5, 32);
-        const camOff = camera.position.clone().sub(controls.target);
-        const curDist = camOff.length();
+        tmpCamOff.copy(camera.position).sub(controls.target);
+        const curDist = tmpCamOff.length();
         if (curDist > 0.5 && trackPoints.length > 1) {
           const nextDist = THREE.MathUtils.damp(curDist, desiredDist, 2.2, dt);
-          camOff.multiplyScalar(nextDist / curDist);
-          camera.position.copy(controls.target).add(camOff);
+          tmpCamOff.multiplyScalar(nextDist / curDist);
+          camera.position.copy(controls.target).add(tmpCamOff);
         }
       }
 
@@ -3357,15 +3421,41 @@ export function GameCanvas({
       emitHud(false, activePrompt);
     };
 
+    let lastPausedRender = 0;
     const tick = () => {
       if (disposed) return;
+      const p = propsRef.current;
+
+      // Suspend GPU/CPU rendering while tab is hidden or a full modal (e.g. RoomPanel with 3D hero preview) covers the canvas
+      if (document.hidden || p.renderPaused) {
+        clock.getDelta();
+        if (isSoftwareGl) afterDraw(tick);
+        else frameId = requestAnimationFrame(tick);
+        return;
+      }
+
       const delta = Math.min(clock.getDelta(), 0.08);
       const elapsed = clock.elapsedTime;
+
+      // When paused in gameplay, drop background animation churn and keep light ~10fps idle refresh
+      if (p.mode === 'play' && p.paused) {
+        const now = performance.now();
+        if (now - lastPausedRender >= 100) {
+          lastPausedRender = now;
+          controls.update();
+          if (camera.position.y < 1.85) {
+            camera.position.y = 1.85;
+          }
+          renderer.render(scene, camera);
+        }
+        if (isSoftwareGl) afterDraw(tick);
+        else frameId = requestAnimationFrame(tick);
+        return;
+      }
 
       aurora.update(elapsed);
       particles.update(elapsed, delta);
 
-      const p = propsRef.current;
       if (p.mode === 'menu') {
         menuGroup.position.y = Math.sin(elapsed * 0.65) * 0.07;
         menuTerrain.update(elapsed);
@@ -3397,6 +3487,8 @@ export function GameCanvas({
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
       resizeObserver.disconnect();
       controls.dispose();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);

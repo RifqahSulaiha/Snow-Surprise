@@ -14,15 +14,29 @@ import {
 } from 'lucide-react';
 import { CAMPAIGN_LEVELS } from '../game/campaign';
 import { HERO_ROSTER, HeroId, getHeroById } from '../game/characters';
-import { ChatMessage, RoomSnapshot } from '../game/multiplayer';
+import {
+  ChatMessage,
+  RealtimeConnectionStatus,
+  RoomSnapshot,
+  getApiBaseUrl,
+  isApinatorKeyConfigured,
+} from '../game/multiplayer';
 import { HeroPreview3D } from './HeroPreview3D';
 
 function sanitizeText(input: string, maxLen: number): string {
   return input.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, maxLen);
 }
 
+function sanitizeRoomName(input: string): string {
+  return input
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .replace(/[^a-zA-Z0-9 _'-]/g, '')
+    .slice(0, 32);
+}
+
 interface OpenRoomListing {
   code: string;
+  name: string;
   hostName: string;
   levelId: number;
   memberCount: number;
@@ -34,6 +48,7 @@ interface RoomPanelProps {
   open: boolean;
   onClose: () => void;
   connected: boolean;
+  connectionStatus?: RealtimeConnectionStatus;
   room: RoomSnapshot | null;
   selfId: string | null;
   playerName: string;
@@ -42,8 +57,10 @@ interface RoomPanelProps {
   onHeroChange: (hero: HeroId) => void;
   defaultLevelId: number;
   error: string | null;
+  pendingAction?: 'create' | 'join' | null;
   onCreateRoom: (params: {
     name: string;
+    roomName: string;
     heroId: HeroId;
     maxMembers: number;
     levelId: number;
@@ -61,12 +78,14 @@ interface RoomPanelProps {
   micError: string | null;
   onToggleMic: () => void;
   onDisableMic: () => void;
+  onRetryConnection?: () => void;
 }
 
 export function RoomPanel({
   open,
   onClose,
   connected,
+  connectionStatus = connected ? 'connected' : 'disconnected',
   room,
   selfId,
   playerName,
@@ -75,6 +94,7 @@ export function RoomPanel({
   onHeroChange,
   defaultLevelId,
   error,
+  pendingAction = null,
   onCreateRoom,
   onJoinRoom,
   onLeaveRoom,
@@ -88,24 +108,49 @@ export function RoomPanel({
   micError,
   onToggleMic,
   onDisableMic,
+  onRetryConnection,
 }: RoomPanelProps) {
   const [maxMembers, setMaxMembers] = useState(2);
-  const [customCode, setCustomCode] = useState('');
+  const [roomName, setRoomName] = useState('');
+  const [roomNameError, setRoomNameError] = useState<string | null>(null);
+  const [viewStep, setViewStep] = useState<'lobby' | 'create'>('lobby');
   const [joinCode, setJoinCode] = useState('');
   const [openRooms, setOpenRooms] = useState<OpenRoomListing[]>([]);
   const [chatInput, setChatInput] = useState('');
+  const [roomChatOpen, setRoomChatOpen] = useState(false);
+  const [lastSeenChatCount, setLastSeenChatCount] = useState(0);
   const [copied, setCopied] = useState(false);
+  const [roomsFetchError, setRoomsFetchError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   void defaultLevelId;
 
+  const formatTime = (ts: number) => {
+    try {
+      return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  };
+
   const fetchRooms = async () => {
     try {
-      const res = await fetch('/api/rooms');
-      if (!res.ok) return;
+      const res = await fetch(`${getApiBaseUrl()}/api/rooms`);
+      if (!res.ok) {
+        setRoomsFetchError('Unable to load open rooms right now.');
+        return;
+      }
+      const ctype = res.headers.get('content-type') || '';
+      if (!ctype.includes('application/json')) {
+        setRoomsFetchError('Room API returned an unexpected response.');
+        return;
+      }
       const data = await res.json();
-      if (Array.isArray(data.rooms)) setOpenRooms(data.rooms);
+      if (Array.isArray(data.rooms)) {
+        setOpenRooms(data.rooms);
+        setRoomsFetchError(null);
+      }
     } catch {
-      // Ignore offline fetch failure
+      setRoomsFetchError('Unable to reach room API — retrying...');
     }
   };
 
@@ -118,8 +163,20 @@ export function RoomPanel({
   }, [open, room]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chat.length, open]);
+    if (!room) {
+      setRoomChatOpen(false);
+      setLastSeenChatCount(0);
+    }
+  }, [room?.code]);
+
+  useEffect(() => {
+    if (roomChatOpen) {
+      setLastSeenChatCount(chat.length);
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chat.length, open, roomChatOpen]);
+
+  const unreadCount = roomChatOpen ? 0 : Math.max(0, chat.length - lastSeenChatCount);
 
   if (!open) return null;
 
@@ -141,43 +198,165 @@ export function RoomPanel({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-[#040916]/82 p-4 sm:p-6">
-      <div className="flex max-h-[90vh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-400/25 bg-[#091226]">
+    <div className="safe-area-hud fixed inset-0 z-40 flex items-center justify-center bg-[#040916]/82 p-2 sm:p-5">
+      <div className="flex max-h-[96dvh] w-full max-w-4xl flex-col overflow-hidden rounded-2xl border border-slate-400/25 bg-[#091226]">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-slate-400/15 px-5 py-4">
+        <div className="flex items-center justify-between border-b border-slate-400/15 px-4 py-2.5 sm:px-5 sm:py-4">
           <div className="flex items-center gap-3">
             <Users className="h-5 w-5 text-cyan-300" />
             <div>
-              <h2 className="font-display text-lg font-medium text-white">
-                {room ? `Room ${room.code}` : 'Multiplayer Rooms'}
+              <h2 className="font-display text-base font-medium text-white sm:text-lg">
+                {room
+                  ? `${room.name || 'Snow Room'} · ${room.code}`
+                  : viewStep === 'create'
+                    ? 'Create Room'
+                    : 'Multiplayer Rooms'}
               </h2>
-              <p className="text-xs text-slate-400">
+              <p className="text-[11px] text-slate-400 sm:text-xs">
                 {room
                   ? `${room.members.length} / ${room.maxMembers} players · ${
                       room.status === 'playing'
                         ? `Playing Level ${room.levelId}`
                         : 'Game starts automatically when room fills'
                     }`
-                  : connected
-                    ? 'Create or join a live room with chat & voice'
-                    : 'Connecting to room server...'}
+                  : connectionStatus === 'connected'
+                    ? 'Connected · Create or join a live room with chat & voice'
+                    : connectionStatus === 'reconnecting'
+                      ? 'Reconnecting to Apinator realtime...'
+                      : connectionStatus === 'connecting'
+                        ? 'Connecting to Apinator realtime...'
+                        : 'Disconnected from Apinator realtime'}
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close room panel"
-            className="rounded-lg border border-slate-400/20 p-2 text-slate-300 hover:border-cyan-300/40 hover:text-white"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            <span
+              className={`rounded-full border px-2.5 py-1 text-[11px] font-medium ${
+                connectionStatus === 'connected'
+                  ? 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200'
+                  : connectionStatus === 'reconnecting' || connectionStatus === 'connecting'
+                    ? 'border-amber-400/50 bg-amber-500/15 text-amber-200'
+                    : 'border-rose-400/50 bg-rose-500/15 text-rose-200'
+              }`}
+            >
+              {connectionStatus === 'connected'
+                ? 'Connected'
+                : connectionStatus === 'reconnecting'
+                  ? 'Reconnecting'
+                  : connectionStatus === 'connecting'
+                    ? 'Connecting'
+                    : 'Disconnected'}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close room panel"
+              className="rounded-lg border border-slate-400/20 p-2 text-slate-300 hover:border-cyan-300/40 hover:text-white"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
+        {/* Connection warning banner when Apinator key missing or disconnected */}
+        {connectionStatus !== 'connected' && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-amber-400/25 bg-amber-950/45 px-4 py-2 text-xs text-amber-100 sm:px-5">
+            <div className="min-w-0">
+              {!isApinatorKeyConfigured() ? (
+                <span>
+                  Apinator App Key not configured. Set <code className="rounded bg-black/30 px-1">VITE_REALTIME_KEY</code> (frontend) and <code className="rounded bg-black/30 px-1">APINATOR_APP_ID</code>, <code className="rounded bg-black/30 px-1">APINATOR_KEY</code>, <code className="rounded bg-black/30 px-1">APINATOR_SECRET</code>, <code className="rounded bg-black/30 px-1">APINATOR_CLUSTER</code> (Vercel server env), then redeploy.
+                </span>
+              ) : connectionStatus === 'reconnecting' ? (
+                <span>Reconnecting to live room service... Solo mode remains available.</span>
+              ) : connectionStatus === 'connecting' ? (
+                <span>Connecting to live room service...</span>
+              ) : (
+                <span>Disconnected from live room service. Check your connection or Apinator credentials.</span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                onRetryConnection?.();
+                fetchRooms();
+              }}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-300/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/25"
+            >
+              <RefreshCw className="h-3 w-3" />
+              Retry
+            </button>
+          </div>
+        )}
+
         {/* Body */}
-        {!room ? (
-          <div className="grid flex-1 grid-cols-1 gap-5 overflow-y-auto p-5 md:grid-cols-2">
-            {/* Create Room */}
+        {!room && viewStep === 'create' ? (
+          /* Clean Create Room Screen: Room Name input + Create Room + Back (no chat) */
+          <div className="flex flex-1 items-center justify-center p-4 sm:p-8">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const cleaned = sanitizeRoomName(roomName).replace(/\s+/g, ' ').trim();
+                if (cleaned.length < 2) {
+                  setRoomNameError('Please enter a Room Name (2-32 characters).');
+                  return;
+                }
+                setRoomNameError(null);
+                onCreateRoom({
+                  name: sanitizeText(playerName, 20) || 'Explorer',
+                  roomName: cleaned,
+                  heroId: selectedHero,
+                  maxMembers,
+                  levelId: 1,
+                });
+              }}
+              className="flex w-full max-w-md flex-col gap-4 rounded-2xl border border-cyan-400/25 bg-[#060d1e] p-5 sm:p-6"
+            >
+              <label className="text-xs font-medium text-slate-200">
+                Room Name
+                <input
+                  type="text"
+                  autoFocus
+                  maxLength={32}
+                  value={roomName}
+                  onChange={(e) => {
+                    setRoomName(sanitizeRoomName(e.target.value));
+                    if (roomNameError) setRoomNameError(null);
+                  }}
+                  placeholder="e.g. Snow Adventure"
+                  className="mt-1.5 w-full rounded-xl border border-slate-400/30 bg-[#0b152c] px-3.5 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
+                />
+              </label>
+
+              {(roomNameError || error) && (
+                <div className="rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+                  {roomNameError || error}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoomNameError(null);
+                    setViewStep('lobby');
+                  }}
+                  className="rounded-xl border border-slate-400/30 px-4 py-2.5 text-xs font-medium text-slate-200 hover:border-cyan-300/40 hover:text-white"
+                >
+                  Back
+                </button>
+                <button
+                  type="submit"
+                  disabled={pendingAction !== null}
+                  className="flex-1 rounded-xl bg-cyan-400 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300 disabled:opacity-50"
+                >
+                  {pendingAction === 'create' ? 'Creating Room...' : 'Create Room'}
+                </button>
+              </div>
+            </form>
+          </div>
+        ) : !room ? (
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-3 sm:gap-5 sm:p-5 md:grid-cols-2">
+            {/* Create Room Setup */}
             <div className="flex flex-col gap-3 rounded-xl border border-slate-400/15 bg-[#060d1e] p-4">
               <h3 className="font-display text-sm font-medium text-cyan-200">
                 Create a Room
@@ -255,32 +434,16 @@ export function RoomPanel({
                 </div>
               </div>
 
-              <label className="text-xs text-slate-300">
-                Custom Room Code (optional)
-                <input
-                  type="text"
-                  maxLength={8}
-                  value={customCode}
-                  onChange={(e) => setCustomCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
-                  placeholder="AUTO"
-                  className="mt-1 w-full rounded-lg border border-slate-400/25 bg-[#0b152c] px-3 py-2 text-xs uppercase tracking-widest text-white outline-none focus:border-cyan-400"
-                />
-              </label>
-
               <button
                 type="button"
-                onClick={() =>
-                  onCreateRoom({
-                    name: sanitizeText(playerName, 20) || 'Explorer',
-                    heroId: selectedHero,
-                    maxMembers,
-                    levelId: 1,
-                    roomCode: customCode || undefined,
-                  })
-                }
-                className="mt-1 rounded-xl bg-cyan-400 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300"
+                disabled={pendingAction !== null}
+                onClick={() => {
+                  setRoomNameError(null);
+                  setViewStep('create');
+                }}
+                className="mt-1 rounded-xl bg-cyan-400 py-2.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-300 disabled:opacity-50"
               >
-                Create Room ({maxMembers} Players · Lv 1)
+                Create Room
               </button>
             </div>
 
@@ -311,17 +474,17 @@ export function RoomPanel({
                 />
                 <button
                   type="button"
-                  disabled={joinCode.length < 4}
+                  disabled={joinCode.length < 4 || pendingAction !== null}
                   onClick={() => onJoinRoom(joinCode)}
                   className="rounded-lg bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-40"
                 >
-                  Join
+                  {pendingAction === 'join' ? 'Joining...' : 'Join'}
                 </button>
               </div>
 
-              {error && (
+              {(error || roomsFetchError) && (
                 <div className="rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
-                  {error}
+                  {error || roomsFetchError}
                 </div>
               )}
 
@@ -336,15 +499,18 @@ export function RoomPanel({
                     <button
                       key={r.code}
                       type="button"
+                      disabled={pendingAction !== null}
                       onClick={() => onJoinRoom(r.code)}
-                      className="flex w-full items-center justify-between rounded-lg border border-slate-500/25 bg-[#0b152c] px-3 py-2.5 text-left transition-colors hover:border-cyan-400/50"
+                      className="flex w-full items-center justify-between rounded-lg border border-slate-500/25 bg-[#0b152c] px-3 py-2.5 text-left transition-colors hover:border-cyan-400/50 disabled:opacity-50"
                     >
                       <div>
                         <div className="text-xs font-semibold text-white">
-                          {r.code} <span className="font-normal text-slate-400">by {r.hostName}</span>
+                          {r.name || r.code}{' '}
+                          <span className="font-mono font-normal text-cyan-300">({r.code})</span>
                         </div>
                         <div className="text-xs text-slate-400">
-                          Level {r.levelId} · {r.status === 'playing' ? 'In Game' : 'Waiting'}
+                          Host: {r.hostName} · Lv {r.levelId} ·{' '}
+                          {r.status === 'playing' ? 'In Game' : 'Waiting'}
                         </div>
                       </div>
                       <span className="text-xs font-medium text-cyan-300 tabular-nums">
@@ -358,14 +524,16 @@ export function RoomPanel({
           </div>
         ) : (
           /* Active Room View: Members + Start + Microphone + Live Chat */
-          <div className="grid flex-1 grid-cols-1 gap-4 overflow-hidden p-5 md:grid-cols-5">
+          <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-3 sm:gap-4 sm:p-5 md:grid-cols-5">
             {/* Left: Members & Controls */}
             <div className="flex flex-col gap-3 md:col-span-2">
               <div className="flex items-center justify-between rounded-xl border border-cyan-400/30 bg-[#061126] px-3.5 py-2.5">
-                <div>
-                  <div className="text-xs text-slate-400">Share Room Code</div>
-                  <div className="font-display text-lg tracking-widest text-cyan-300">
-                    {room.code}
+                <div className="min-w-0">
+                  <div className="truncate text-xs font-semibold text-white">
+                    {room.name || 'Snow Room'}
+                  </div>
+                  <div className="font-display text-base tracking-widest text-cyan-300">
+                    ID: {room.code}
                   </div>
                 </div>
                 <button
@@ -393,9 +561,11 @@ export function RoomPanel({
                     >
                       <div className="flex items-center gap-2">
                         <span
-                          className="h-2.5 w-2.5 rounded-full"
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[10px] font-bold text-slate-950"
                           style={{ backgroundColor: hero.accent }}
-                        />
+                        >
+                          {(m.name || 'P').charAt(0).toUpperCase()}
+                        </span>
                         <span className="font-medium text-white">
                           {m.name} {m.id === selfId ? '(You)' : ''}
                         </span>
@@ -494,7 +664,7 @@ export function RoomPanel({
                 )}
               </div>
 
-              <div className="mt-auto flex items-center gap-2">
+              <div className="mt-auto flex flex-wrap items-center gap-2">
                 {isHost && (
                   <button
                     type="button"
@@ -507,6 +677,30 @@ export function RoomPanel({
                 )}
                 <button
                   type="button"
+                  onClick={() => {
+                    setRoomChatOpen((prev) => {
+                      const next = !prev;
+                      if (next) setLastSeenChatCount(chat.length);
+                      return next;
+                    });
+                  }}
+                  aria-expanded={roomChatOpen}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-xl border px-3 py-2.5 text-xs font-medium transition-colors ${
+                    roomChatOpen
+                      ? 'border-cyan-400 bg-cyan-400/20 text-cyan-100'
+                      : 'border-slate-400/30 bg-[#0b152c] text-slate-200 hover:border-cyan-300/50 hover:text-white'
+                  }`}
+                >
+                  <MessageSquare className="h-3.5 w-3.5 text-cyan-300" />
+                  <span>{roomChatOpen ? 'Hide Chat' : 'Chat'}</span>
+                  {unreadCount > 0 && (
+                    <span className="ml-0.5 rounded-full bg-cyan-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950 tabular-nums">
+                      {unreadCount > 9 ? '9+' : unreadCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
                   onClick={onLeaveRoom}
                   className="inline-flex items-center justify-center gap-1 rounded-xl border border-rose-400/30 px-3 py-2.5 text-xs text-rose-200 hover:bg-rose-950/60"
                 >
@@ -516,61 +710,98 @@ export function RoomPanel({
               </div>
             </div>
 
-            {/* Right: Live Room Chat */}
-            <div className="flex min-h-[260px] flex-col overflow-hidden rounded-xl border border-slate-400/15 bg-[#060d1e] md:col-span-3">
-              <div className="flex items-center gap-2 border-b border-slate-400/15 px-3.5 py-2.5 text-xs font-medium text-slate-200">
-                <MessageSquare className="h-3.5 w-3.5 text-cyan-300" />
-                <span>Room Chat</span>
-              </div>
-              <div className="flex-1 space-y-2 overflow-y-auto p-3.5">
-                {chat.length === 0 ? (
-                  <p className="text-center text-xs text-slate-500">
-                    Say hello to your squad!
-                  </p>
-                ) : (
-                  chat.map((msg) => {
-                    const hero = getHeroById(msg.heroId);
-                    return (
-                      <div
-                        key={msg.id}
-                        className={`text-xs ${msg.system ? 'italic text-slate-400' : 'text-slate-100'}`}
-                      >
-                        {!msg.system && (
-                          <span
-                            className="mr-1.5 font-semibold"
-                            style={{ color: hero.accent }}
-                          >
-                            {msg.senderName}:
-                          </span>
-                        )}
-                        <span className="break-words">{msg.text}</span>
-                      </div>
-                    );
-                  })
-                )}
-                <div ref={chatEndRef} />
-              </div>
-              <form
-                onSubmit={handleSend}
-                className="flex items-center gap-2 border-t border-slate-400/15 p-2.5"
-              >
-                <input
-                  type="text"
-                  maxLength={240}
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  placeholder="Type a message..."
-                  className="flex-1 rounded-lg border border-slate-500/25 bg-[#0b152c] px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
-                />
-                <button
-                  type="submit"
-                  aria-label="Send message"
-                  className="rounded-lg bg-cyan-400 p-2 text-slate-950 hover:bg-cyan-300"
+            {/* Right: Collapsible Live Room Chat (only available inside an active room) */}
+            {roomChatOpen ? (
+              <div className="flex min-h-[240px] flex-col overflow-hidden rounded-xl border border-cyan-400/25 bg-[#060d1e] md:col-span-3">
+                <div className="flex items-center justify-between border-b border-slate-400/15 px-3.5 py-2.5 text-xs font-medium text-slate-200">
+                  <div className="flex items-center gap-2">
+                    <MessageSquare className="h-3.5 w-3.5 text-cyan-300" />
+                    <span>Room Chat · {room.name || room.code}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRoomChatOpen(false)}
+                    className="rounded-md border border-slate-500/30 px-2 py-1 text-[11px] text-slate-300 hover:text-white"
+                  >
+                    Close
+                  </button>
+                </div>
+                <div className="flex-1 space-y-2 overflow-y-auto p-3.5">
+                  {chat.length === 0 ? (
+                    <p className="text-center text-xs text-slate-500">
+                      Say hello to your squad!
+                    </p>
+                  ) : (
+                    chat.map((msg) => {
+                      const hero = getHeroById(msg.heroId);
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`rounded-lg px-2.5 py-1.5 text-xs ${
+                            msg.system
+                              ? 'bg-slate-800/35 italic text-slate-400'
+                              : 'bg-[#0b152c] text-slate-100'
+                          }`}
+                        >
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span
+                              className={`font-semibold ${msg.system ? 'text-slate-400' : ''}`}
+                              style={msg.system ? undefined : { color: hero.accent }}
+                            >
+                              {msg.system ? 'Room' : msg.senderName}
+                            </span>
+                            <span className="shrink-0 text-[10px] text-slate-500 tabular-nums">
+                              {formatTime(msg.timestamp)}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 break-words">{msg.text}</div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+                <form
+                  onSubmit={handleSend}
+                  className="flex items-center gap-2 border-t border-slate-400/15 p-2.5"
                 >
-                  <Send className="h-3.5 w-3.5" />
+                  <input
+                    type="text"
+                    maxLength={240}
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Type a message..."
+                    className="flex-1 rounded-lg border border-slate-500/25 bg-[#0b152c] px-3 py-2.5 text-xs text-white outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    type="submit"
+                    aria-label="Send message"
+                    className="inline-flex h-9 items-center gap-1 rounded-lg bg-cyan-400 px-3 text-xs font-semibold text-slate-950 hover:bg-cyan-300"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Send</span>
+                  </button>
+                </form>
+              </div>
+            ) : (
+              <div className="flex min-h-[160px] flex-col items-center justify-center gap-2.5 rounded-xl border border-dashed border-slate-600/50 bg-[#060d1e]/60 p-6 text-center md:col-span-3">
+                <MessageSquare className="h-6 w-6 text-cyan-300/70" />
+                <p className="text-xs text-slate-300">
+                  Room chat is ready for <span className="font-semibold text-white">{room.name || room.code}</span>.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoomChatOpen(true);
+                    setLastSeenChatCount(chat.length);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-400/40 bg-cyan-400/15 px-4 py-2 text-xs font-medium text-cyan-100 hover:bg-cyan-400/25"
+                >
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  <span>Open Room Chat{unreadCount > 0 ? ` (${unreadCount} new)` : ''}</span>
                 </button>
-              </form>
-            </div>
+              </div>
+            )}
           </div>
         )}
       </div>

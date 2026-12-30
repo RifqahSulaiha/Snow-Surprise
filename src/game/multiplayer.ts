@@ -1,4 +1,16 @@
+import {
+  Apinator,
+  Channel,
+  ConnectionState as ApinatorConnectionState,
+  PresenceChannel,
+} from '@apinator/client';
 import { HeroId } from './characters';
+
+export type RealtimeConnectionStatus =
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected';
 
 export interface RemotePlayerSnapshot {
   id: string;
@@ -32,6 +44,7 @@ export interface RoomWorldState {
 
 export interface RoomSnapshot {
   code: string;
+  name: string;
   hostId: string;
   maxMembers: number;
   levelId: number;
@@ -85,27 +98,141 @@ export interface MultiplayerCallbacks {
   onRoomError?: (message: string) => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onChatHistory?: (msgs: ChatMessage[]) => void;
-  onPlayerState?: (playerId: string, name: string, state: NonNullable<RemotePlayerSnapshot['state']>) => void;
+  onPlayerState?: (
+    playerId: string,
+    name: string,
+    state: NonNullable<RemotePlayerSnapshot['state']>
+  ) => void;
   onPlayerShoot?: (evt: RemoteShotEvent) => void;
   onWorldEvent?: (evt: WorldEventMessage) => void;
   onLevelRestart?: (evt: LevelRestartEvent) => void;
   onLevelComplete?: (levelId: number) => void;
-  onConnectionChange?: (connected: boolean) => void;
-  onMicStateChange?: (enabled: boolean, muted: boolean, speaking: boolean, error: string | null) => void;
+  onConnectionChange?: (connected: boolean, status: RealtimeConnectionStatus) => void;
+  onPendingChange?: (pending: 'create' | 'join' | null) => void;
+  onMicStateChange?: (
+    enabled: boolean,
+    muted: boolean,
+    speaking: boolean,
+    error: string | null
+  ) => void;
 }
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 };
 
+const VALID_HERO_IDS = new Set<HeroId>(['lyra', 'kael', 'vex', 'torin']);
+const VALID_ANIMS = new Set([
+  'idle',
+  'walk',
+  'run',
+  'jump',
+  'action',
+  'shoot',
+  'death-crush',
+  'death-blast',
+  'death-fall',
+  'celebrate',
+]);
+const VALID_WORLD_KINDS = new Set([
+  'switch',
+  'target',
+  'turret',
+  'collectible',
+  'surprise',
+  'block',
+  'bossHit',
+]);
+
+function safeHero(v: unknown): HeroId {
+  return typeof v === 'string' && VALID_HERO_IDS.has(v as HeroId) ? (v as HeroId) : 'lyra';
+}
+
+function clampNum(v: unknown, min: number, max: number, fallback = 0): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function cleanText(v: unknown, maxLen: number): string {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, maxLen);
+}
+
+export function getRealtimeKey(): string {
+  return ((import.meta.env.VITE_REALTIME_KEY as string | undefined) || '').trim();
+}
+
+export function getRealtimeCluster(): string {
+  return ((import.meta.env.VITE_REALTIME_CLUSTER as string | undefined) || 'us').trim() || 'us';
+}
+
+export function isApinatorKeyConfigured(): boolean {
+  return getRealtimeKey().length > 0;
+}
+
+export function getApiBaseUrl(): string {
+  const raw = ((import.meta.env.VITE_API_URL as string | undefined) || '').trim();
+  return raw.replace(/\/+$/, '').replace(/\/api$/i, '');
+}
+
+function roomChannelName(code: string): string {
+  return `presence-room-${code.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)}`;
+}
+
+// Keep a single module-level Apinator client to avoid duplicate connections in React Strict Mode.
+let sharedClient: Apinator | null = null;
+let sharedClientKey = '';
+let sharedClientCluster = '';
+const sharedAuthHeaders: Record<string, string> = {};
+
+function getOrCreateApinatorClient(): Apinator | null {
+  const appKey = getRealtimeKey();
+  if (!appKey) return null;
+  const cluster = getRealtimeCluster();
+  if (sharedClient && sharedClientKey === appKey && sharedClientCluster === cluster) {
+    return sharedClient;
+  }
+  if (sharedClient) {
+    try {
+      sharedClient.disconnect();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  sharedClientKey = appKey;
+  sharedClientCluster = cluster;
+  sharedClient = new Apinator({
+    appKey,
+    cluster,
+    authEndpoint: `${getApiBaseUrl()}/api/apinator/auth`,
+    authHeaders: sharedAuthHeaders,
+    authEncoding: 'json',
+    enableReconnect: true,
+    maxReconnectAttempts: 10,
+  });
+  return sharedClient;
+}
+
 export class MultiplayerClient {
-  private ws: WebSocket | null = null;
-  private reconnectTimer: number | null = null;
-  private intentionalClose = false;
+  private client: Apinator | null = null;
+  private channel: PresenceChannel | null = null;
+  private subscribedChannelName: string | null = null;
+  private pendingChannelName: string | null = null;
+  private stateHandler: ((data: unknown) => void) | null = null;
+  private hasConnectedOnce = false;
+  private status: RealtimeConnectionStatus = 'disconnected';
+  private disposed = false;
+
   private selfId: string | null = null;
+  private selfName = 'Explorer';
+  private selfHero: HeroId = 'lyra';
   private sessionToken: string | null = null;
   private room: RoomSnapshot | null = null;
   private callbacks: MultiplayerCallbacks = {};
+  private actionPending: 'create' | 'join' | null = null;
+  private presenceIds = new Set<string>();
+  private lastStateBroadcastAt = 0;
 
   // Real WebRTC Voice Chat state
   private localStream: MediaStream | null = null;
@@ -135,213 +262,644 @@ export class MultiplayerClient {
     return this.sessionToken;
   }
 
+  public getStatus(): RealtimeConnectionStatus {
+    return this.status;
+  }
+
   public isConnected(): boolean {
-    return this.ws?.readyState === WebSocket.OPEN;
+    return this.status === 'connected';
   }
 
   public isSpeaking(): boolean {
     return this.speaking && this.micEnabled && !this.micMuted;
   }
 
+  private setStatus(next: RealtimeConnectionStatus): void {
+    this.status = next;
+    this.callbacks.onConnectionChange?.(next === 'connected', next);
+  }
+
+  private setActionPending(next: 'create' | 'join' | null): void {
+    this.actionPending = next;
+    this.callbacks.onPendingChange?.(next);
+  }
+
   public connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (this.disposed) return;
+    if (!isApinatorKeyConfigured()) {
+      this.setStatus('disconnected');
       return;
     }
-    this.intentionalClose = false;
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const url = `${proto}//${window.location.host}/ws`;
-    const ws = new WebSocket(url);
-    this.ws = ws;
 
-    ws.onopen = () => {
-      this.callbacks.onConnectionChange?.(true);
-    };
+    const client = getOrCreateApinatorClient();
+    if (!client) {
+      this.setStatus('disconnected');
+      return;
+    }
+    this.client = client;
 
-    ws.onmessage = (event) => {
-      let msg: Record<string, unknown>;
+    if (!this.stateHandler) {
+      this.stateHandler = (raw: unknown) => {
+        if (this.disposed) return;
+        const states = (raw || {}) as { current?: ApinatorConnectionState };
+        const current = states.current;
+        if (current === 'connected') {
+          this.hasConnectedOnce = true;
+          this.setStatus('connected');
+          if (this.pendingChannelName && !this.subscribedChannelName) {
+            const toSub = this.pendingChannelName;
+            this.pendingChannelName = null;
+            this.subscribeRoomChannel(toSub);
+          }
+        } else if (current === 'connecting') {
+          this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+        } else if (current === 'disconnected') {
+          this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'disconnected');
+        } else if (current === 'unavailable') {
+          this.setStatus('disconnected');
+        } else {
+          this.setStatus('connecting');
+        }
+      };
+      client.bind('state_change', this.stateHandler);
+    }
+
+    if (client.state === 'connected') {
+      this.hasConnectedOnce = true;
+      this.setStatus('connected');
+    } else if (client.state === 'connecting') {
+      this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+    } else {
+      this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+      client.connect();
+    }
+  }
+
+  public retryNow(): void {
+    if (!isApinatorKeyConfigured()) {
+      this.setStatus('disconnected');
+      this.callbacks.onRoomError?.(
+        'Missing VITE_REALTIME_KEY environment variable. Add your Apinator App Key in Vercel and redeploy.'
+      );
+      return;
+    }
+    const client = getOrCreateApinatorClient();
+    if (!client) return;
+    this.client = client;
+    this.setStatus(this.hasConnectedOnce ? 'reconnecting' : 'connecting');
+    try {
+      client.disconnect();
+    } catch {
+      // Ignore
+    }
+    client.connect();
+  }
+
+  private async apiPost(payload: Record<string, unknown>): Promise<{
+    ok: boolean;
+    status: number;
+    data: Record<string, unknown>;
+  }> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.sessionToken) {
+      headers.Authorization = `Bearer ${this.sessionToken}`;
+    }
+    const res = await fetch(`${getApiBaseUrl()}/api/rooms`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    let data: Record<string, unknown> = {};
+    try {
+      const json = await res.json();
+      if (json && typeof json === 'object' && !Array.isArray(json)) {
+        data = json as Record<string, unknown>;
+      }
+    } catch {
+      // Ignore JSON parse failure
+    }
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  private unsubscribeCurrentChannel(): void {
+    if (this.channel) {
+      this.channel.unbindAll();
+    }
+    if (this.client && this.subscribedChannelName) {
       try {
-        msg = JSON.parse(String(event.data));
+        this.client.unsubscribe(this.subscribedChannelName);
       } catch {
-        return;
+        // Ignore cleanup errors
       }
-      this.handleMessage(msg);
-    };
-
-    ws.onclose = () => {
-      this.callbacks.onConnectionChange?.(false);
-      this.ws = null;
-      if (!this.intentionalClose) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 2000);
-      }
-    };
-
-    ws.onerror = () => {
-      ws.close();
-    };
+    }
+    this.channel = null;
+    this.subscribedChannelName = null;
+    this.pendingChannelName = null;
+    this.presenceIds.clear();
   }
 
-  private send(payload: Record<string, unknown>): void {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify(payload));
+  private subscribeRoomChannel(channelName: string): void {
+    if (!this.client) {
+      this.connect();
+    }
+    if (!this.client) {
+      this.callbacks.onRoomError?.(
+        'Apinator realtime key is missing (VITE_REALTIME_KEY). Lobby saved, but live sync requires VITE_REALTIME_KEY.'
+      );
+      return;
+    }
+
+    if (this.sessionToken) {
+      sharedAuthHeaders.Authorization = `Bearer ${this.sessionToken}`;
+    }
+
+    if (this.subscribedChannelName === channelName && this.channel) {
+      return;
+    }
+
+    this.unsubscribeCurrentChannel();
+
+    if (this.client.state !== 'connected') {
+      this.pendingChannelName = channelName;
+      if (this.client.state !== 'connecting') {
+        this.client.connect();
+      }
+      return;
+    }
+
+    const ch = this.client.subscribe(channelName) as PresenceChannel;
+    this.channel = ch;
+    this.subscribedChannelName = channelName;
+    this.bindChannelEvents(ch);
+  }
+
+  private syncPresenceMembers(ch: PresenceChannel): void {
+    if (!this.room) return;
+    const members = ch.getMembers();
+    if (members.length === 0) return;
+    const nextIds = new Set<string>();
+    const merged: RemotePlayerSnapshot[] = [];
+    for (const m of members) {
+      const uid = String(m.user_id || '');
+      if (!uid || nextIds.has(uid)) continue;
+      nextIds.add(uid);
+      const existing = this.room.members.find((x) => x.id === uid);
+      const info = (m.user_info || {}) as Record<string, unknown>;
+      merged.push({
+        id: uid,
+        name: cleanText(info.name, 20) || existing?.name || 'Explorer',
+        heroId: safeHero(info.heroId ?? existing?.heroId),
+        isHost: uid === this.room.hostId || Boolean(info.isHost),
+        speaking: existing?.speaking ?? false,
+        state: existing?.state ?? null,
+      });
+    }
+    if (merged.length > 0) {
+      this.presenceIds = nextIds;
+      this.room = { ...this.room, members: merged };
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
     }
   }
 
-  private handleMessage(msg: Record<string, unknown>): void {
-    const type = String(msg.type || '');
-    switch (type) {
-      case 'connected':
-        this.selfId = String(msg.clientId || '');
-        this.sessionToken = typeof msg.sessionToken === 'string' ? msg.sessionToken : null;
-        break;
-      case 'room:joined': {
-        this.selfId = String(msg.clientId || this.selfId || '');
-        const room = msg.room as RoomSnapshot;
-        this.room = room;
-        this.callbacks.onRoomUpdate?.(room, this.selfId);
-        if (Array.isArray(msg.chat)) {
-          this.callbacks.onChatHistory?.(msg.chat as ChatMessage[]);
-        }
-        if (this.micEnabled) {
-          this.ensurePeerConnections();
-        }
-        break;
+  private bindChannelEvents(ch: Channel): void {
+    const pch = ch as PresenceChannel;
+
+    // Apinator system presence events
+    pch.bind('realtime:subscription_succeeded', () => {
+      this.syncPresenceMembers(pch);
+      if (this.micEnabled) {
+        this.ensurePeerConnections();
       }
-      case 'room:updated': {
-        const room = msg.room as RoomSnapshot;
-        this.room = room;
-        if (typeof msg.leftId === 'string') {
-          this.closePeer(msg.leftId);
-        }
-        this.callbacks.onRoomUpdate?.(room, this.selfId);
-        if (this.micEnabled && typeof msg.joinedId === 'string' && msg.joinedId !== this.selfId) {
-          this.initiateCall(msg.joinedId);
-        }
-        break;
+    });
+
+    pch.bind('realtime:subscription_error', (errData: unknown) => {
+      const msg =
+        errData && typeof errData === 'object' && 'error' in errData
+          ? String((errData as { error?: unknown }).error || 'Channel authorization failed.')
+          : 'Could not authorize multiplayer room channel.';
+      this.callbacks.onRoomError?.(msg);
+    });
+
+    pch.bind('realtime:member_added', (raw: unknown) => {
+      if (!this.room || !raw || typeof raw !== 'object') return;
+      const m = raw as { user_id?: unknown; user_info?: Record<string, unknown> };
+      const uid = String(m.user_id || '');
+      if (!uid || this.presenceIds.has(uid)) return;
+      this.presenceIds.add(uid);
+      const info = m.user_info || {};
+      if (!this.room.members.some((x) => x.id === uid)) {
+        const nextMembers: RemotePlayerSnapshot[] = [
+          ...this.room.members,
+          {
+            id: uid,
+            name: cleanText(info.name, 20) || 'Explorer',
+            heroId: safeHero(info.heroId),
+            isHost: uid === this.room.hostId || Boolean(info.isHost),
+            speaking: false,
+            state: null,
+          },
+        ];
+        this.room = { ...this.room, members: nextMembers };
+        this.callbacks.onRoomUpdate?.(this.room, this.selfId);
       }
-      case 'room:started': {
-        const room = msg.room as RoomSnapshot;
-        this.room = room;
-        this.callbacks.onRoomUpdate?.(room, this.selfId);
-        this.callbacks.onRoomStarted?.(
-          room,
-          Number(msg.levelId || room.levelId),
-          Number(msg.runNonce || room.runNonce)
-        );
-        if (this.micEnabled) {
-          this.ensurePeerConnections();
-        }
-        break;
+      if (this.micEnabled && uid !== this.selfId) {
+        this.initiateCall(uid);
       }
-      case 'room:left':
-        this.room = null;
-        this.closeAllPeers();
-        this.callbacks.onRoomUpdate?.(null, this.selfId);
-        break;
-      case 'room:error':
-        this.callbacks.onRoomError?.(String(msg.message || 'Room action failed.'));
-        break;
-      case 'chat:message':
-        this.callbacks.onChatMessage?.(msg.message as ChatMessage);
-        break;
-      case 'player:state':
-        this.callbacks.onPlayerState?.(
-          String(msg.playerId),
-          String(msg.name || 'Player'),
-          msg.state as NonNullable<RemotePlayerSnapshot['state']>
-        );
-        break;
-      case 'player:shoot':
-        this.callbacks.onPlayerShoot?.(msg as unknown as RemoteShotEvent);
-        break;
-      case 'world:event':
-        this.callbacks.onWorldEvent?.(msg as unknown as WorldEventMessage);
-        break;
-      case 'level:restart':
-        this.callbacks.onLevelRestart?.(msg as unknown as LevelRestartEvent);
-        break;
-      case 'level:complete':
-        this.callbacks.onLevelComplete?.(Number(msg.levelId));
-        break;
-      case 'rtc:signal':
-        this.handleRtcSignal(
-          String(msg.fromId || ''),
-          String(msg.signalType || ''),
-          msg.data
-        );
-        break;
+    });
+
+    pch.bind('realtime:member_removed', (raw: unknown) => {
+      if (!this.room || !raw || typeof raw !== 'object') return;
+      const m = raw as { user_id?: unknown };
+      const uid = String(m.user_id || '');
+      if (!uid) return;
+      this.presenceIds.delete(uid);
+      this.closePeer(uid);
+      const remaining = this.room.members.filter((x) => x.id !== uid);
+      this.room = { ...this.room, members: remaining };
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+    });
+
+    // Server-triggered authoritative room events
+    ch.bind('room:updated', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as { room?: RoomSnapshot; joinedId?: string; leftId?: string };
+      if (data.leftId) this.closePeer(data.leftId);
+      if (data.room && data.room.code === this.room?.code) {
+        this.room = data.room;
+        this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      }
+      if (this.micEnabled && data.joinedId && data.joinedId !== this.selfId) {
+        this.initiateCall(data.joinedId);
+      }
+    });
+
+    ch.bind('room:started', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as { room?: RoomSnapshot; levelId?: number; runNonce?: number };
+      if (data.room) this.room = data.room;
+      if (!this.room) return;
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      this.callbacks.onRoomStarted?.(
+        this.room,
+        clampInt(data.levelId ?? this.room.levelId, 1, 20, this.room.levelId),
+        Number(data.runNonce ?? this.room.runNonce)
+      );
+      if (this.micEnabled) this.ensurePeerConnections();
+    });
+
+    ch.bind('chat:message', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as { message?: ChatMessage };
+      if (data.message && typeof data.message.text === 'string') {
+        this.callbacks.onChatMessage?.(data.message);
+      }
+    });
+
+    ch.bind('level:complete', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as { levelId?: number; maxUnlockedLevel?: number };
+      if (this.room && typeof data.maxUnlockedLevel === 'number') {
+        this.room = {
+          ...this.room,
+          maxUnlockedLevel: Math.max(this.room.maxUnlockedLevel, data.maxUnlockedLevel),
+        };
+      }
+      this.callbacks.onLevelComplete?.(clampInt(data.levelId, 1, 20, 1));
+    });
+
+    // Low-latency peer-to-peer client events (not echoed back to sender)
+    ch.bind('client-player-state', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const playerId = cleanText(d.playerId, 40);
+      if (!playerId || playerId === this.selfId) return;
+      const animRaw = cleanText(d.anim, 24);
+      const state: NonNullable<RemotePlayerSnapshot['state']> = {
+        x: clampNum(d.x, -32, 32, 0),
+        y: clampNum(d.y, -10, 18, 1),
+        z: clampNum(d.z, -32, 32, 0),
+        vx: clampNum(d.vx, -24, 24, 0),
+        vy: clampNum(d.vy, -25, 25, 0),
+        vz: clampNum(d.vz, -24, 24, 0),
+        yaw: clampNum(d.yaw, -Math.PI * 4, Math.PI * 4, 0),
+        anim: VALID_ANIMS.has(animRaw) ? animRaw : 'idle',
+        speaking: Boolean(d.speaking),
+        heroId: safeHero(d.heroId),
+      };
+      this.callbacks.onPlayerState?.(playerId, cleanText(d.name, 20) || 'Player', state);
+    });
+
+    ch.bind('client-player-shoot', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const playerId = cleanText(d.playerId, 40);
+      if (!playerId || playerId === this.selfId) return;
+      this.callbacks.onPlayerShoot?.({
+        playerId,
+        heroId: safeHero(d.heroId),
+        x: clampNum(d.x, -32, 32, 0),
+        y: clampNum(d.y, -4, 18, 1),
+        z: clampNum(d.z, -32, 32, 0),
+        dx: clampNum(d.dx, -2, 2, 0),
+        dy: clampNum(d.dy, -2, 2, 0),
+        dz: clampNum(d.dz, -2, 2, 1),
+      });
+    });
+
+    ch.bind('client-world-event', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const senderId = cleanText(d.senderId, 40);
+      const kind = cleanText(d.kind, 24);
+      const id = cleanText(d.id, 64).replace(/[^a-zA-Z0-9_-]/g, '');
+      if (!senderId || senderId === this.selfId || !VALID_WORLD_KINDS.has(kind) || !id) return;
+      this.callbacks.onWorldEvent?.({
+        senderId,
+        kind: kind as WorldEventMessage['kind'],
+        id,
+        value: typeof d.value === 'number' ? d.value : undefined,
+      });
+    });
+
+    ch.bind('client-player-died', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      const rawKind = cleanText(d.deathKind, 24);
+      this.callbacks.onLevelRestart?.({
+        levelId: this.room?.levelId ?? 1,
+        runNonce: this.room?.runNonce ?? 1,
+        victimId: cleanText(d.victimId, 40),
+        victimName: cleanText(d.victimName, 20) || 'Teammate',
+        cause: cleanText(d.cause, 80) || 'CLAIMED BY THE FROST',
+        deathKind: rawKind === 'death-blast' || rawKind === 'death-fall' ? rawKind : 'death-crush',
+      });
+    });
+
+    ch.bind('client-chat-message', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const msg = (raw as { message?: ChatMessage }).message;
+      if (msg && msg.senderId !== this.selfId && typeof msg.text === 'string') {
+        this.callbacks.onChatMessage?.(msg);
+      }
+    });
+
+    ch.bind('client-rtc-signal', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as Record<string, unknown>;
+      if (d.toId !== this.selfId) return;
+      this.handleRtcSignal(
+        cleanText(d.fromId, 40),
+        cleanText(d.signalType, 20),
+        d.data
+      );
+    });
+  }
+
+  private triggerClientEvent(event: string, data: Record<string, unknown>): void {
+    if (!this.channel || !this.channel.subscribed) return;
+    try {
+      this.channel.trigger(event, data);
+    } catch {
+      // Ignore transient disconnected triggers
     }
   }
 
-  public createRoom(params: {
+  // ===================== PUBLIC ROOM ACTIONS =====================
+
+  public async createRoom(params: {
     name: string;
+    roomName: string;
     heroId: HeroId;
     maxMembers: number;
     levelId: number;
     roomCode?: string;
-  }): void {
-    this.connect();
-    const run = () => this.send({ type: 'room:create', ...params });
-    if (this.isConnected()) run();
-    else window.setTimeout(run, 350);
+  }): Promise<void> {
+    if (this.actionPending) return;
+    const cleanedRoomName = params.roomName
+      .replace(/[\u0000-\u001F\u007F<>]/g, '')
+      .replace(/[^a-zA-Z0-9 _'-]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 32);
+    if (cleanedRoomName.length < 2) {
+      this.callbacks.onRoomError?.('Please enter a valid Room Name (2-32 characters).');
+      return;
+    }
+    this.selfName = cleanText(params.name, 20) || 'Explorer';
+    this.selfHero = params.heroId;
+    this.setActionPending('create');
+    try {
+      const { ok, data } = await this.apiPost({
+        action: 'create',
+        name: this.selfName,
+        roomName: cleanedRoomName,
+        heroId: params.heroId,
+        maxMembers: params.maxMembers,
+      });
+      if (!ok || !data.room) {
+        this.callbacks.onRoomError?.(String(data.error || 'Could not create room.'));
+        return;
+      }
+      this.selfId = String(data.playerId || '');
+      this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
+      this.room = data.room as RoomSnapshot;
+      if (Array.isArray(data.chat)) {
+        this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
+      }
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      const chName =
+        typeof data.channelName === 'string' ? data.channelName : roomChannelName(this.room.code);
+      this.subscribeRoomChannel(chName);
+    } catch {
+      this.callbacks.onRoomError?.('Network error while creating room. Please try again.');
+    } finally {
+      this.setActionPending(null);
+    }
   }
 
-  public joinRoom(params: { roomCode: string; name: string; heroId: HeroId }): void {
-    this.connect();
-    const run = () => this.send({ type: 'room:join', ...params });
-    if (this.isConnected()) run();
-    else window.setTimeout(run, 350);
+  public async joinRoom(params: {
+    roomCode: string;
+    name: string;
+    heroId: HeroId;
+  }): Promise<void> {
+    if (this.actionPending) return;
+    const cleaned = params.roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    if (cleaned.length < 4) {
+      this.callbacks.onRoomError?.('Enter a valid room code (4-8 characters).');
+      return;
+    }
+    this.selfName = cleanText(params.name, 20) || 'Explorer';
+    this.selfHero = params.heroId;
+    this.setActionPending('join');
+    try {
+      const { ok, data } = await this.apiPost({
+        action: 'join',
+        roomCode: cleaned,
+        name: this.selfName,
+        heroId: params.heroId,
+      });
+      if (!ok || !data.room) {
+        this.callbacks.onRoomError?.(String(data.error || 'Could not join room.'));
+        return;
+      }
+      this.selfId = String(data.playerId || '');
+      this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
+      this.room = data.room as RoomSnapshot;
+      if (Array.isArray(data.chat)) {
+        this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
+      }
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      const chName =
+        typeof data.channelName === 'string' ? data.channelName : roomChannelName(this.room.code);
+      this.subscribeRoomChannel(chName);
+      if (this.room.status === 'playing') {
+        this.callbacks.onRoomStarted?.(this.room, this.room.levelId, this.room.runNonce);
+      }
+    } catch {
+      this.callbacks.onRoomError?.('Network error while joining room. Please try again.');
+    } finally {
+      this.setActionPending(null);
+    }
   }
 
   public leaveRoom(): void {
-    this.send({ type: 'room:leave' });
-    this.room = null;
+    const token = this.sessionToken;
+    this.unsubscribeCurrentChannel();
     this.closeAllPeers();
+    this.room = null;
+    this.sessionToken = null;
+    delete sharedAuthHeaders.Authorization;
     this.callbacks.onRoomUpdate?.(null, this.selfId);
+    if (token) {
+      fetch(`${getApiBaseUrl()}/api/rooms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action: 'leave' }),
+      }).catch(() => {});
+    }
   }
 
-  public startRoom(levelId?: number): void {
-    this.send({ type: 'room:start', levelId });
+  public async startRoom(levelId?: number): Promise<void> {
+    if (!this.room || !this.sessionToken) return;
+    const { ok, data } = await this.apiPost({ action: 'start', levelId });
+    if (!ok) {
+      this.callbacks.onRoomError?.(String(data.error || 'Could not start room.'));
+      return;
+    }
+    if (data.room) {
+      this.room = data.room as RoomSnapshot;
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      this.callbacks.onRoomStarted?.(this.room, this.room.levelId, this.room.runNonce);
+    }
   }
 
-  public setRoomLevel(levelId: number): void {
-    this.send({ type: 'room:setLevel', levelId });
+  public async setRoomLevel(levelId: number): Promise<void> {
+    if (!this.room || !this.sessionToken) return;
+    const { ok, data } = await this.apiPost({ action: 'setLevel', levelId });
+    if (!ok) {
+      this.callbacks.onRoomError?.(String(data.error || 'Level locked.'));
+      return;
+    }
+    if (data.room) {
+      this.room = data.room as RoomSnapshot;
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+    }
   }
 
   public updateHero(heroId: HeroId): void {
-    this.send({ type: 'player:hero', heroId });
+    this.selfHero = heroId;
+    if (!this.room || !this.sessionToken) return;
+    this.apiPost({ action: 'hero', heroId })
+      .then(({ ok, data }) => {
+        if (ok && data.room) {
+          this.room = data.room as RoomSnapshot;
+          this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+        }
+      })
+      .catch(() => {});
   }
 
   public sendChat(text: string): void {
-    this.send({ type: 'chat:send', text });
+    const cleaned = cleanText(text, 240);
+    if (!cleaned || !this.room || !this.selfId) return;
+    const optimistic: ChatMessage = {
+      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: this.selfId,
+      senderName: this.selfName,
+      heroId: this.selfHero,
+      text: cleaned,
+      timestamp: Date.now(),
+    };
+    this.callbacks.onChatMessage?.(optimistic);
+    this.triggerClientEvent('client-chat-message', { message: optimistic });
+    if (this.sessionToken) {
+      this.apiPost({ action: 'chat', text: cleaned }).catch(() => {});
+    }
   }
 
   public sendPlayerState(state: NonNullable<RemotePlayerSnapshot['state']>): void {
-    if (!this.room) return;
-    this.send({
-      type: 'player:state',
-      ...state,
+    if (!this.room || !this.selfId) return;
+    const now = performance.now();
+    if (now - this.lastStateBroadcastAt < 120) return; // ~8 updates/sec free-tier rate
+    this.lastStateBroadcastAt = now;
+    this.triggerClientEvent('client-player-state', {
+      playerId: this.selfId,
+      name: this.selfName,
+      x: Math.round(state.x * 100) / 100,
+      y: Math.round(state.y * 100) / 100,
+      z: Math.round(state.z * 100) / 100,
+      vx: Math.round(state.vx * 100) / 100,
+      vy: Math.round(state.vy * 100) / 100,
+      vz: Math.round(state.vz * 100) / 100,
+      yaw: Math.round(state.yaw * 100) / 100,
+      anim: state.anim,
       speaking: this.isSpeaking(),
+      heroId: this.selfHero,
     });
   }
 
   public sendShoot(shot: Omit<RemoteShotEvent, 'playerId'>): void {
-    if (!this.room) return;
-    this.send({ type: 'player:shoot', ...shot });
+    if (!this.room || !this.selfId) return;
+    this.triggerClientEvent('client-player-shoot', {
+      playerId: this.selfId,
+      ...shot,
+      heroId: this.selfHero,
+    });
   }
 
   public sendWorldEvent(kind: WorldEventMessage['kind'], id: string, value?: number): void {
-    if (!this.room) return;
-    this.send({ type: 'world:event', kind, id, value });
+    if (!this.room || !this.selfId) return;
+    this.triggerClientEvent('client-world-event', {
+      senderId: this.selfId,
+      kind,
+      id,
+      value,
+    });
   }
 
   public sendPlayerDied(cause: string, deathKind: string): void {
-    if (!this.room) return;
-    this.send({ type: 'player:died', cause, deathKind });
+    if (!this.room || !this.selfId) return;
+    this.triggerClientEvent('client-player-died', {
+      victimId: this.selfId,
+      victimName: this.selfName,
+      cause,
+      deathKind,
+    });
   }
 
   public sendLevelComplete(levelId: number): void {
-    if (!this.room) return;
-    this.send({ type: 'level:complete', levelId });
+    if (!this.room || !this.sessionToken) return;
+    this.apiPost({ action: 'complete', levelId })
+      .then(({ ok, data }) => {
+        if (ok && data.room) {
+          this.room = data.room as RoomSnapshot;
+          this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+        }
+      })
+      .catch(() => {});
   }
 
   // ===================== REAL MICROPHONE / WEBRTC VOICE CHAT =====================
@@ -370,7 +928,6 @@ export class MultiplayerClient {
       this.micMuted = false;
       this.startSpeakingMonitor(stream);
       this.emitMicState();
-      // Always attach our new audio track & renegotiate with EVERY room member so both sides can hear & reply!
       this.ensurePeerConnections(true);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Microphone permission denied.';
@@ -426,7 +983,9 @@ export class MultiplayerClient {
 
   private startSpeakingMonitor(stream: MediaStream): void {
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AudioCtx();
       const src = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
@@ -455,7 +1014,7 @@ export class MultiplayerClient {
         }
       }, 140);
     } catch {
-      // Optional speaking ring monitor; mic still works without it
+      // Optional speaking ring monitor
     }
   }
 
@@ -487,8 +1046,8 @@ export class MultiplayerClient {
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
-        this.send({
-          type: 'rtc:signal',
+        this.triggerClientEvent('client-rtc-signal', {
+          fromId: this.selfId,
           toId: peerId,
           signalType: 'ice',
           data: e.candidate,
@@ -533,8 +1092,8 @@ export class MultiplayerClient {
       this.attachLocalTracksToPeer(pc);
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
-      this.send({
-        type: 'rtc:signal',
+      this.triggerClientEvent('client-rtc-signal', {
+        fromId: this.selfId,
         toId: peerId,
         signalType: 'offer',
         data: offer,
@@ -544,13 +1103,16 @@ export class MultiplayerClient {
     }
   }
 
-  private async handleRtcSignal(fromId: string, signalType: string, data: unknown): Promise<void> {
+  private async handleRtcSignal(
+    fromId: string,
+    signalType: string,
+    data: unknown
+  ): Promise<void> {
     if (!fromId || fromId === this.selfId) return;
     try {
       const pc = this.getOrCreatePeer(fromId);
       if (signalType === 'offer') {
         const desc = new RTCSessionDescription(data as RTCSessionDescriptionInit);
-        // Handle simultaneous offer glare cleanly: polite peer yields
         if (pc.signalingState !== 'stable') {
           const isPolite = (this.selfId ?? '') > fromId;
           if (!isPolite) return;
@@ -564,15 +1126,17 @@ export class MultiplayerClient {
         this.attachLocalTracksToPeer(pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
-        this.send({
-          type: 'rtc:signal',
+        this.triggerClientEvent('client-rtc-signal', {
+          fromId: this.selfId,
           toId: fromId,
           signalType: 'answer',
           data: answer,
         });
       } else if (signalType === 'answer') {
         if (pc.signalingState === 'have-local-offer') {
-          await pc.setRemoteDescription(new RTCSessionDescription(data as RTCSessionDescriptionInit));
+          await pc.setRemoteDescription(
+            new RTCSessionDescription(data as RTCSessionDescriptionInit)
+          );
         }
       } else if (signalType === 'ice') {
         await pc.addIceCandidate(new RTCIceCandidate(data as RTCIceCandidateInit));
@@ -601,15 +1165,18 @@ export class MultiplayerClient {
   }
 
   public dispose(): void {
-    this.intentionalClose = true;
-    if (this.reconnectTimer !== null) {
-      window.clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
+    this.disposed = true;
+    this.unsubscribeCurrentChannel();
+    if (this.client && this.stateHandler) {
+      this.client.unbind('state_change', this.stateHandler);
+      this.stateHandler = null;
     }
     this.disableMic();
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
   }
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
 }

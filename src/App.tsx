@@ -28,6 +28,9 @@ import {
   ShowcaseSelection,
 } from './components/GameCanvas';
 import { RoomPanel } from './components/RoomPanel';
+import { TouchControls } from './components/TouchControls';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import {
   CAMPAIGN_CONFIG,
   CAMPAIGN_LEVELS,
@@ -45,6 +48,7 @@ import {
 import {
   ChatMessage,
   MultiplayerClient,
+  RealtimeConnectionStatus,
   RoomSnapshot,
 } from './game/multiplayer';
 import {
@@ -95,9 +99,11 @@ export default function App() {
   const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
   const [hudChatInput, setHudChatInput] = useState('');
   const [mpConnected, setMpConnected] = useState(false);
+  const [mpStatus, setMpStatus] = useState<RealtimeConnectionStatus>('disconnected');
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [selfId, setSelfId] = useState<string | null>(null);
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [roomPending, setRoomPending] = useState<'create' | 'join' | null>(null);
   const [chat, setChat] = useState<ChatMessage[]>([]);
   const [playerName, setPlayerName] = useState('Explorer');
   const [micEnabled, setMicEnabled] = useState(false);
@@ -169,23 +175,31 @@ export default function App() {
     const client = new MultiplayerClient();
     mpRef.current = client;
     client.setCallbacks({
-      onConnectionChange: (c) => setMpConnected(c),
+      onConnectionChange: (c, st) => {
+        setMpConnected(c);
+        setMpStatus(st);
+      },
       onRoomUpdate: (nextRoom, sid) => {
         setRoom(nextRoom);
         if (sid) setSelfId(sid);
         if (!nextRoom) {
+          prevRoomMemberIdsRef.current.clear();
           bridgeRef.current?.clearRemotePlayers();
           setChat([]);
         } else {
-          // Prune disconnected peers from 3D world
           setRoomError(null);
-          const ids = new Set(nextRoom.members.map((m) => m.id));
+          const nextIds = new Set(nextRoom.members.map((m) => m.id));
+          prevRoomMemberIdsRef.current.forEach((oldId) => {
+            if (!nextIds.has(oldId)) {
+              bridgeRef.current?.removeRemotePlayer(oldId);
+            }
+          });
+          prevRoomMemberIdsRef.current = nextIds;
           nextRoom.members.forEach((m) => {
             if (m.id !== sid && m.state) {
               bridgeRef.current?.updateRemotePlayer(m.id, m.name, m.state);
             }
           });
-          void ids;
         }
       },
       onRoomStarted: (_nextRoom, levelId) => {
@@ -194,6 +208,7 @@ export default function App() {
         startLevelLocal(levelId);
       },
       onRoomError: (msg) => setRoomError(msg),
+      onPendingChange: (p) => setRoomPending(p),
       onChatHistory: (msgs) => setChat(msgs),
       onChatMessage: (msg) => {
         setChat((prev) => [...prev.slice(-79), msg]);
@@ -351,7 +366,8 @@ export default function App() {
   };
 
   return (
-    <main className="relative h-screen w-screen overflow-hidden bg-[#050b19] text-slate-100 select-none">
+    <main className="relative h-[100dvh] w-screen overflow-hidden bg-[#050b19] text-slate-100 select-none">
+      <OfflineIndicator />
       {/* Persistent full-viewport 3D WebGL Engine */}
       <GameCanvas
         mode={engineMode}
@@ -364,6 +380,7 @@ export default function App() {
         showcase={showcase}
         activeLevel={activeLevel}
         paused={paused}
+        renderPaused={roomPanelOpen}
         levelRunId={levelRunId}
         bridgeRef={bridgeRef}
         onHudUpdate={setHud}
@@ -431,7 +448,7 @@ export default function App() {
               <Radio className="h-4 w-4 text-cyan-300" />
               <span>
                 {room
-                  ? `Room ${room.code} (${room.members.length}/${room.maxMembers})`
+                  ? `${room.name || 'Room'} · ${room.code} (${room.members.length}/${room.maxMembers})`
                   : 'Online Rooms'}
               </span>
             </button>
@@ -458,6 +475,8 @@ export default function App() {
               <Users className="h-4 w-4 text-cyan-300/80" />
               <span>{room ? `Room ${room.code}` : '1P Solo Only'}</span>
             </div>
+
+            <PWAInstallButton />
           </div>
         </div>
       )}
@@ -998,8 +1017,10 @@ export default function App() {
           {room && chatDrawerOpen && (
             <div className="pointer-events-auto fixed bottom-20 right-5 z-20 flex h-64 w-72 flex-col overflow-hidden rounded-xl border border-slate-400/25 bg-[#091226]/95">
               <div className="flex items-center justify-between border-b border-slate-400/15 px-3 py-2 text-xs font-medium text-cyan-200">
-                <span>Squad Chat · {room.code}</span>
-                <div className="flex items-center gap-2">
+                <span className="truncate">
+                  {room.name || 'Squad'} · {room.code}
+                </span>
+                <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
                     onClick={() => mpRef.current?.enableMic()}
@@ -1024,14 +1045,27 @@ export default function App() {
               <div className="flex-1 space-y-1.5 overflow-y-auto p-3 text-xs">
                 {chat.map((msg) => {
                   const hero = getHeroById(msg.heroId);
+                  const ts = new Date(msg.timestamp).toLocaleTimeString([], {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  });
                   return (
-                    <div key={msg.id} className={msg.system ? 'italic text-slate-400' : 'text-slate-100'}>
-                      {!msg.system && (
-                        <span className="mr-1 font-semibold" style={{ color: hero.accent }}>
-                          {msg.senderName}:
+                    <div
+                      key={msg.id}
+                      className={`rounded-md px-2 py-1 ${
+                        msg.system ? 'bg-slate-800/35 italic text-slate-400' : 'bg-[#0b152c] text-slate-100'
+                      }`}
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span
+                          className={`font-semibold ${msg.system ? 'text-slate-400' : ''}`}
+                          style={msg.system ? undefined : { color: hero.accent }}
+                        >
+                          {msg.system ? 'Room' : msg.senderName}
                         </span>
-                      )}
-                      <span className="break-words">{msg.text}</span>
+                        <span className="shrink-0 text-[10px] text-slate-500 tabular-nums">{ts}</span>
+                      </div>
+                      <div className="break-words">{msg.text}</div>
                     </div>
                   );
                 })}
@@ -1086,10 +1120,15 @@ export default function App() {
                 {hud.promptText}
               </div>
             )}
-            <div className="rounded-lg bg-[#050b18]/85 px-3.5 py-1 text-xs text-slate-300/90 whitespace-nowrap">
+            <div className="hidden rounded-lg bg-[#050b18]/85 px-3.5 py-1 text-xs text-slate-300/90 whitespace-nowrap lg:block">
               WASD/Arrows Move · Shift Run · Space Jump · Click or F Shoot · E Interact
             </div>
           </div>
+
+          <TouchControls
+            bridgeRef={bridgeRef}
+            active={!paused && !roomPanelOpen && !chatDrawerOpen && !hud?.deathState}
+          />
 
           {/* Pause Overlay */}
           {paused && (
@@ -1278,6 +1317,7 @@ export default function App() {
         open={roomPanelOpen}
         onClose={() => setRoomPanelOpen(false)}
         connected={mpConnected}
+        connectionStatus={mpStatus}
         room={room}
         selfId={selfId}
         playerName={playerName}
@@ -1286,14 +1326,19 @@ export default function App() {
         onHeroChange={handleHeroChange}
         defaultLevelId={activeLevelId}
         error={roomError}
-        onCreateRoom={(params) => mpRef.current?.createRoom(params)}
-        onJoinRoom={(code) =>
+        pendingAction={roomPending}
+        onCreateRoom={(params) => {
+          setRoomError(null);
+          mpRef.current?.createRoom(params);
+        }}
+        onJoinRoom={(code) => {
+          setRoomError(null);
           mpRef.current?.joinRoom({
             roomCode: code,
             name: playerName.trim() || 'Explorer',
             heroId: save.player.selectedHero,
-          })
-        }
+          });
+        }}
         onLeaveRoom={() => mpRef.current?.leaveRoom()}
         onStartRoom={(levelId) => mpRef.current?.startRoom(levelId)}
         onSetRoomLevel={(levelId) => mpRef.current?.setRoomLevel(levelId)}
@@ -1305,6 +1350,7 @@ export default function App() {
         micError={micError}
         onToggleMic={() => mpRef.current?.enableMic()}
         onDisableMic={() => mpRef.current?.disableMic()}
+        onRetryConnection={() => mpRef.current?.retryNow()}
       />
     </main>
   );

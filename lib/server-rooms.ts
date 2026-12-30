@@ -1,0 +1,795 @@
+import crypto from 'crypto';
+import { MongoClient, Collection } from 'mongodb';
+import { Apinator, authenticateChannel } from '@apinator/server';
+
+export type HeroId = 'lyra' | 'kael' | 'vex' | 'torin';
+export const VALID_HEROES = new Set<HeroId>(['lyra', 'kael', 'vex', 'torin']);
+export const MAX_ROOMS = 200;
+export const MAX_ROOM_MEMBERS = 4;
+const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+const API_RATE_WINDOW_MS = 60_000;
+const API_RATE_MAX_REQUESTS = 120;
+
+export interface RoomMemberRecord {
+  id: string;
+  name: string;
+  heroId: HeroId;
+  isHost: boolean;
+  joinedAt: number;
+  lastSeenAt: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  senderId: string;
+  senderName: string;
+  heroId: HeroId;
+  text: string;
+  timestamp: number;
+  system?: boolean;
+}
+
+export interface RoomRecord {
+  code: string;
+  name: string;
+  nameLower: string;
+  hostId: string;
+  maxMembers: number;
+  levelId: number;
+  maxUnlockedLevel: number;
+  levelStartedAt: number;
+  status: 'waiting' | 'playing';
+  runNonce: number;
+  members: RoomMemberRecord[];
+  chat: ChatMessageRecord[];
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: Date;
+}
+
+export interface PublicRoomSnapshot {
+  code: string;
+  name: string;
+  hostId: string;
+  maxMembers: number;
+  levelId: number;
+  maxUnlockedLevel: number;
+  status: 'waiting' | 'playing';
+  runNonce: number;
+  members: Array<{
+    id: string;
+    name: string;
+    heroId: HeroId;
+    isHost: boolean;
+    speaking: boolean;
+    state: null;
+  }>;
+  worldState: {
+    activatedSwitches: string[];
+    brokenTargets: string[];
+    disabledTurrets: string[];
+    collectedItems: string[];
+    openedSurprises: string[];
+    lockedBlocks: string[];
+    bossHits: number;
+  };
+}
+
+// ---------- Environment helpers ----------
+export function isApinatorConfigured(): boolean {
+  return Boolean(
+    process.env.APINATOR_APP_ID?.trim() &&
+      process.env.APINATOR_KEY?.trim() &&
+      process.env.APINATOR_SECRET?.trim()
+  );
+}
+
+export function isMongoConfigured(): boolean {
+  return Boolean(process.env.MONGODB_URI?.trim());
+}
+
+function getApinatorServer(): Apinator | null {
+  const appId = process.env.APINATOR_APP_ID?.trim();
+  const key = process.env.APINATOR_KEY?.trim();
+  const secret = process.env.APINATOR_SECRET?.trim();
+  const cluster = (process.env.APINATOR_CLUSTER || process.env.VITE_REALTIME_CLUSTER || 'us').trim();
+  if (!appId || !key || !secret) return null;
+  return new Apinator({ appId, key, secret, cluster });
+}
+
+// In-memory random fallback for session signing when APINATOR_SECRET is not set locally.
+const EPHEMERAL_SIGNING_KEY = crypto.randomBytes(32).toString('hex');
+
+function getSigningSecret(): string {
+  return process.env.SESSION_SIGNING_SECRET?.trim() || process.env.APINATOR_SECRET?.trim() || EPHEMERAL_SIGNING_KEY;
+}
+
+// ---------- Session token (HMAC-SHA256, stateless across Vercel functions) ----------
+interface SessionPayload {
+  pid: string;
+  code: string;
+  iat: number;
+}
+
+export function signSessionToken(playerId: string, roomCode: string): string {
+  const payload: SessionPayload = { pid: playerId, code: roomCode, iat: Date.now() };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifySessionToken(token: string | undefined | null): SessionPayload | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+  try {
+    const expected = crypto.createHmac('sha256', getSigningSecret()).update(encoded).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as SessionPayload;
+    if (
+      !parsed ||
+      typeof parsed.pid !== 'string' ||
+      typeof parsed.code !== 'string' ||
+      typeof parsed.iat !== 'number'
+    ) {
+      return null;
+    }
+    // Tokens expire after 12 hours
+    if (Date.now() - parsed.iat > 12 * 60 * 60 * 1000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function extractBearerToken(headerValue: string | string[] | undefined): string | null {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue;
+  if (!raw || typeof raw !== 'string') return null;
+  const match = raw.match(/^Bearer\s+([A-Za-z0-9._-]+)$/);
+  return match ? match[1] : null;
+}
+
+// ---------- CORS & Rate limiting ----------
+const EXTRA_ALLOWED_ORIGINS = new Set<string>(
+  [
+    'https://snow-surprise-pi.vercel.app',
+    'https://ais-dev-m2lj5gucyvon5mfqxxs5v7-1054148183523.asia-east1.run.app',
+    'https://ais-pre-m2lj5gucyvon5mfqxxs5v7-1054148183523.asia-east1.run.app',
+    process.env.APP_URL || '',
+    ...(process.env.ALLOWED_ORIGINS || '').split(','),
+  ]
+    .map((o) => {
+      const cleaned = o.trim().replace(/\/+$/, '');
+      if (!cleaned) return '';
+      try {
+        const u = new URL(cleaned);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
+        return `${u.protocol}//${u.host}`.toLowerCase();
+      } catch {
+        return '';
+      }
+    })
+    .filter(Boolean)
+);
+
+export function isAllowedOrigin(
+  originHeader: string | string[] | undefined,
+  hostHeaderRaw: string | string[] | undefined
+): boolean {
+  const origin = Array.isArray(originHeader) ? originHeader[0] : originHeader;
+  if (!origin || typeof origin !== 'string') return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const normalized = `${parsed.protocol}//${parsed.host}`.toLowerCase();
+    if (EXTRA_ALLOWED_ORIGINS.has(normalized)) return true;
+    const hostHeader = (Array.isArray(hostHeaderRaw) ? hostHeaderRaw[0] : hostHeaderRaw || '')
+      .split(',')[0]
+      .trim();
+    if (!hostHeader) return true;
+    const expectedHost = hostHeader.split(':')[0].toLowerCase();
+    return parsed.hostname.toLowerCase() === expectedHost;
+  } catch {
+    return false;
+  }
+}
+
+const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+
+export function checkRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const safeIp = (ip || 'unknown').slice(0, 64);
+  const existing = rateBuckets.get(safeIp);
+  if (!existing || now - existing.windowStart >= API_RATE_WINDOW_MS) {
+    rateBuckets.set(safeIp, { windowStart: now, count: 1 });
+    return true;
+  }
+  existing.count += 1;
+  if (rateBuckets.size > 5000) {
+    rateBuckets.forEach((v, k) => {
+      if (now - v.windowStart > API_RATE_WINDOW_MS * 2) rateBuckets.delete(k);
+    });
+  }
+  return existing.count <= API_RATE_MAX_REQUESTS;
+}
+
+// ---------- Input sanitizers ----------
+export function cleanString(value: unknown, maxLen: number, fallback = ''): string {
+  if (typeof value !== 'string') return fallback;
+  return value
+    .replace(/[\u0000-\u001F\u007F]/g, '')
+    .replace(/[<>]/g, '')
+    .trim()
+    .slice(0, maxLen);
+}
+
+export function cleanRoomCode(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+}
+
+export function cleanRoomName(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .replace(/[^a-zA-Z0-9 _'-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 32);
+}
+
+export function safeHero(value: unknown): HeroId {
+  if (typeof value === 'string' && VALID_HEROES.has(value as HeroId)) {
+    return value as HeroId;
+  }
+  return 'lyra';
+}
+
+export function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+export function generatePlayerId(): string {
+  return `p-${crypto.randomBytes(6).toString('hex')}`;
+}
+
+export function generateRoomCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(3);
+  let suffix = '';
+  for (let i = 0; i < 3; i++) {
+    suffix += chars[bytes[i] % chars.length];
+  }
+  return `SNW${suffix}`;
+}
+
+export function roomChannelName(code: string): string {
+  return `presence-room-${cleanRoomCode(code)}`;
+}
+
+export function serializeRoom(room: RoomRecord): PublicRoomSnapshot {
+  return {
+    code: room.code,
+    name: room.name,
+    hostId: room.hostId,
+    maxMembers: room.maxMembers,
+    levelId: room.levelId,
+    maxUnlockedLevel: room.maxUnlockedLevel,
+    status: room.status,
+    runNonce: room.runNonce,
+    members: room.members.map((m) => ({
+      id: m.id,
+      name: m.name,
+      heroId: m.heroId,
+      isHost: m.isHost,
+      speaking: false,
+      state: null,
+    })),
+    worldState: {
+      activatedSwitches: [],
+      brokenTargets: [],
+      disabledTurrets: [],
+      collectedItems: [],
+      openedSurprises: [],
+      lockedBlocks: [],
+      bossHits: 0,
+    },
+  };
+}
+
+// ---------- Storage (MongoDB Atlas when MONGODB_URI is set, in-memory fallback for local preview) ----------
+const globalStore = globalThis as typeof globalThis & {
+  __snowSurpriseMongoClientPromise?: Promise<MongoClient>;
+  __snowSurpriseMemoryRooms?: Map<string, RoomRecord>;
+  __snowSurpriseMongoIndexesReady?: boolean;
+};
+
+function getMemoryRooms(): Map<string, RoomRecord> {
+  if (!globalStore.__snowSurpriseMemoryRooms) {
+    globalStore.__snowSurpriseMemoryRooms = new Map<string, RoomRecord>();
+  }
+  const now = Date.now();
+  globalStore.__snowSurpriseMemoryRooms.forEach((r, k) => {
+    if (r.expiresAt.getTime() < now) globalStore.__snowSurpriseMemoryRooms?.delete(k);
+  });
+  return globalStore.__snowSurpriseMemoryRooms;
+}
+
+async function getRoomsCollection(): Promise<Collection<RoomRecord> | null> {
+  const uri = process.env.MONGODB_URI?.trim();
+  if (!uri) return null;
+  if (!globalStore.__snowSurpriseMongoClientPromise) {
+    const client = new MongoClient(uri, {
+      maxPoolSize: 5,
+      serverSelectionTimeoutMS: 5000,
+    });
+    globalStore.__snowSurpriseMongoClientPromise = client.connect();
+  }
+  const client = await globalStore.__snowSurpriseMongoClientPromise;
+  const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';
+  const col = client.db(dbName).collection<RoomRecord>('rooms');
+  if (!globalStore.__snowSurpriseMongoIndexesReady) {
+    globalStore.__snowSurpriseMongoIndexesReady = true;
+    await col.createIndex({ code: 1 }, { unique: true }).catch(() => {});
+    await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+  }
+  return col;
+}
+
+export async function listOpenRooms(): Promise<
+  Array<{
+    code: string;
+    name: string;
+    hostName: string;
+    levelId: number;
+    maxUnlockedLevel: number;
+    memberCount: number;
+    maxMembers: number;
+    status: string;
+  }>
+> {
+  const col = await getRoomsCollection();
+  const docs = col
+    ? await col
+        .find({ expiresAt: { $gt: new Date() } })
+        .sort({ updatedAt: -1 })
+        .limit(50)
+        .toArray()
+    : Array.from(getMemoryRooms().values())
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 50);
+
+  return docs
+    .filter((r) => r.members.length < r.maxMembers)
+    .map((r) => {
+      const host = r.members.find((m) => m.id === r.hostId);
+      return {
+        code: r.code,
+        name: r.name,
+        hostName: host?.name ?? 'Host',
+        levelId: r.levelId,
+        maxUnlockedLevel: r.maxUnlockedLevel,
+        memberCount: r.members.length,
+        maxMembers: r.maxMembers,
+        status: r.status,
+      };
+    });
+}
+
+export async function getRoomByCode(code: string): Promise<RoomRecord | null> {
+  const safeCode = cleanRoomCode(code);
+  if (safeCode.length < 4) return null;
+  const col = await getRoomsCollection();
+  if (col) {
+    return col.findOne({ code: safeCode });
+  }
+  return getMemoryRooms().get(safeCode) ?? null;
+}
+
+async function saveRoom(room: RoomRecord): Promise<void> {
+  room.updatedAt = Date.now();
+  room.expiresAt = new Date(Date.now() + ROOM_TTL_MS);
+  const col = await getRoomsCollection();
+  if (col) {
+    await col.replaceOne({ code: room.code }, room, { upsert: true });
+    return;
+  }
+  getMemoryRooms().set(room.code, room);
+}
+
+async function deleteRoom(code: string): Promise<void> {
+  const safeCode = cleanRoomCode(code);
+  const col = await getRoomsCollection();
+  if (col) {
+    await col.deleteOne({ code: safeCode });
+    return;
+  }
+  getMemoryRooms().delete(safeCode);
+}
+
+async function countRooms(): Promise<number> {
+  const col = await getRoomsCollection();
+  if (col) return col.countDocuments({ expiresAt: { $gt: new Date() } });
+  return getMemoryRooms().size;
+}
+
+async function findRoomByNameLower(nameLower: string): Promise<RoomRecord | null> {
+  const col = await getRoomsCollection();
+  if (col) return col.findOne({ nameLower });
+  for (const r of getMemoryRooms().values()) {
+    if (r.nameLower === nameLower) return r;
+  }
+  return null;
+}
+
+// ---------- Apinator server trigger helper ----------
+async function triggerRoomEvent(code: string, name: string, payload: Record<string, unknown>): Promise<void> {
+  const ap = getApinatorServer();
+  if (!ap) return;
+  try {
+    await ap.trigger({
+      name,
+      channel: roomChannelName(code),
+      data: JSON.stringify(payload),
+    });
+  } catch {
+    // Non-fatal: client events & presence also carry live updates
+  }
+}
+
+function makeSystemMessage(text: string): ChatMessageRecord {
+  return {
+    id: `sys-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+    senderId: 'system',
+    senderName: 'Room',
+    heroId: 'lyra',
+    text: cleanString(text, 240),
+    timestamp: Date.now(),
+    system: true,
+  };
+}
+
+function appendChat(room: RoomRecord, msg: ChatMessageRecord): void {
+  room.chat.push(msg);
+  if (room.chat.length > 80) room.chat.splice(0, room.chat.length - 80);
+}
+
+// ---------- Action Result Types ----------
+export type ApiResult = { status: number; body: Record<string, unknown> };
+
+export async function handleCreateRoom(body: Record<string, unknown>): Promise<ApiResult> {
+  if ((await countRooms()) >= MAX_ROOMS) {
+    return { status: 429, body: { error: 'Server room limit reached. Try again soon.' } };
+  }
+  const name = cleanString(body.name, 20, 'Explorer') || 'Explorer';
+  const roomName = cleanRoomName(body.roomName);
+  if (roomName.length < 2) {
+    return {
+      status: 400,
+      body: { error: 'Please enter a valid Room Name (2-32 letters, numbers, or spaces).' },
+    };
+  }
+  const existingName = await findRoomByNameLower(roomName.toLowerCase());
+  if (existingName) {
+    return {
+      status: 409,
+      body: { error: `A room named "${roomName}" already exists. Choose a different name.` },
+    };
+  }
+
+  let code = generateRoomCode();
+  for (let i = 0; i < 8; i++) {
+    const taken = await getRoomByCode(code);
+    if (!taken) break;
+    code = generateRoomCode();
+  }
+
+  const maxMembers = clampInt(body.maxMembers, 2, MAX_ROOM_MEMBERS, 2);
+  const heroId = safeHero(body.heroId);
+  const playerId = generatePlayerId();
+  const now = Date.now();
+  const sysMsg = makeSystemMessage(
+    `${name} created "${roomName}" (${code}, ${maxMembers} players). Starts at Level 1.`
+  );
+
+  const room: RoomRecord = {
+    code,
+    name: roomName,
+    nameLower: roomName.toLowerCase(),
+    hostId: playerId,
+    maxMembers,
+    levelId: 1,
+    maxUnlockedLevel: 1,
+    levelStartedAt: 0,
+    status: 'waiting',
+    runNonce: 1,
+    members: [
+      {
+        id: playerId,
+        name,
+        heroId,
+        isHost: true,
+        joinedAt: now,
+        lastSeenAt: now,
+      },
+    ],
+    chat: [sysMsg],
+    createdAt: now,
+    updatedAt: now,
+    expiresAt: new Date(now + ROOM_TTL_MS),
+  };
+
+  await saveRoom(room);
+  const sessionToken = signSessionToken(playerId, code);
+  return {
+    status: 201,
+    body: {
+      playerId,
+      sessionToken,
+      room: serializeRoom(room),
+      chat: room.chat,
+      channelName: roomChannelName(code),
+    },
+  };
+}
+
+export async function handleJoinRoom(body: Record<string, unknown>): Promise<ApiResult> {
+  const code = cleanRoomCode(body.roomCode);
+  if (code.length < 4) {
+    return { status: 400, body: { error: 'Enter a valid room code (4-8 characters).' } };
+  }
+  const room = await getRoomByCode(code);
+  if (!room) {
+    return { status: 404, body: { error: `Room "${code}" not found.` } };
+  }
+  if (room.members.length >= room.maxMembers) {
+    return { status: 409, body: { error: `Room "${code}" is full (${room.maxMembers}/${room.maxMembers}).` } };
+  }
+
+  const name = cleanString(body.name, 20, 'Explorer') || 'Explorer';
+  const heroId = safeHero(body.heroId);
+  const playerId = generatePlayerId();
+  const now = Date.now();
+
+  room.members.push({
+    id: playerId,
+    name,
+    heroId,
+    isHost: false,
+    joinedAt: now,
+    lastSeenAt: now,
+  });
+
+  const joinMsg = makeSystemMessage(`${name} joined as ${heroId.toUpperCase()}.`);
+  appendChat(room, joinMsg);
+
+  let autoStarted = false;
+  if (room.status === 'waiting' && room.members.length >= room.maxMembers) {
+    room.status = 'playing';
+    room.levelStartedAt = now;
+    room.runNonce += 1;
+    appendChat(room, makeSystemMessage(`Room is full — starting Level ${room.levelId}!`));
+    autoStarted = true;
+  }
+
+  await saveRoom(room);
+  const serialized = serializeRoom(room);
+  await triggerRoomEvent(code, 'room:updated', { room: serialized, joinedId: playerId });
+  await triggerRoomEvent(code, 'chat:message', { message: joinMsg });
+  if (autoStarted) {
+    await triggerRoomEvent(code, 'room:started', {
+      room: serialized,
+      levelId: room.levelId,
+      runNonce: room.runNonce,
+    });
+  }
+
+  const sessionToken = signSessionToken(playerId, code);
+  return {
+    status: 200,
+    body: {
+      playerId,
+      sessionToken,
+      room: serialized,
+      chat: room.chat,
+      channelName: roomChannelName(code),
+    },
+  };
+}
+
+export async function handleAuthenticatedRoomAction(
+  action: string,
+  body: Record<string, unknown>,
+  token: string | null
+): Promise<ApiResult> {
+  const session = verifySessionToken(token);
+  if (!session) {
+    return { status: 401, body: { error: 'Unauthorized room session.' } };
+  }
+  const room = await getRoomByCode(session.code);
+  if (!room) {
+    return { status: 404, body: { error: 'Room no longer exists.' } };
+  }
+  const member = room.members.find((m) => m.id === session.pid);
+  if (!member) {
+    return { status: 403, body: { error: 'Player is not a member of this room.' } };
+  }
+  member.lastSeenAt = Date.now();
+
+  if (action === 'leave') {
+    room.members = room.members.filter((m) => m.id !== member.id);
+    if (room.members.length === 0) {
+      await deleteRoom(room.code);
+      return { status: 200, body: { ok: true, deleted: true } };
+    }
+    if (room.hostId === member.id) {
+      room.members[0].isHost = true;
+      room.hostId = room.members[0].id;
+    }
+    const leftMsg = makeSystemMessage(`${member.name} left the room.`);
+    appendChat(room, leftMsg);
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', { room: serialized, leftId: member.id });
+    await triggerRoomEvent(room.code, 'chat:message', { message: leftMsg });
+    return { status: 200, body: { ok: true } };
+  }
+
+  if (action === 'hero') {
+    member.heroId = safeHero(body.heroId);
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', { room: serialized });
+    return { status: 200, body: { room: serialized } };
+  }
+
+  if (action === 'setLevel') {
+    if (room.hostId !== member.id) {
+      return { status: 403, body: { error: 'Only the host can change the level.' } };
+    }
+    const requested = clampInt(body.levelId, 1, 20, room.levelId);
+    if (requested > room.maxUnlockedLevel) {
+      return {
+        status: 400,
+        body: { error: `Complete Level ${requested - 1} first to unlock Level ${requested}.` },
+      };
+    }
+    room.levelId = requested;
+    room.runNonce += 1;
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', { room: serialized });
+    return { status: 200, body: { room: serialized } };
+  }
+
+  if (action === 'start') {
+    if (room.hostId !== member.id) {
+      return { status: 403, body: { error: 'Only the host can start the room.' } };
+    }
+    if (body.levelId !== undefined) {
+      const requested = clampInt(body.levelId, 1, 20, room.levelId);
+      if (requested > room.maxUnlockedLevel) {
+        return {
+          status: 400,
+          body: { error: `Complete Level ${requested - 1} first to unlock Level ${requested}.` },
+        };
+      }
+      room.levelId = requested;
+    }
+    room.status = 'playing';
+    room.levelStartedAt = Date.now();
+    room.runNonce += 1;
+    const msg = makeSystemMessage(`Starting Level ${room.levelId}!`);
+    appendChat(room, msg);
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'chat:message', { message: msg });
+    await triggerRoomEvent(room.code, 'room:started', {
+      room: serialized,
+      levelId: room.levelId,
+      runNonce: room.runNonce,
+    });
+    return { status: 200, body: { room: serialized } };
+  }
+
+  if (action === 'complete') {
+    const completedLevel = clampInt(body.levelId, 1, 20, room.levelId);
+    if (completedLevel !== room.levelId) {
+      return { status: 400, body: { error: 'Level mismatch.' } };
+    }
+    if (room.levelStartedAt && Date.now() - room.levelStartedAt < 3000) {
+      return { status: 400, body: { error: 'Level cleared too quickly.' } };
+    }
+    let msgText = `Team cleared Level ${completedLevel}!`;
+    if (completedLevel >= room.maxUnlockedLevel && completedLevel < 20) {
+      room.maxUnlockedLevel = completedLevel + 1;
+      msgText = `Team cleared Level ${completedLevel}! Level ${room.maxUnlockedLevel} is now unlocked!`;
+    }
+    const msg = makeSystemMessage(msgText);
+    appendChat(room, msg);
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', { room: serialized });
+    await triggerRoomEvent(room.code, 'chat:message', { message: msg });
+    await triggerRoomEvent(room.code, 'level:complete', {
+      levelId: completedLevel,
+      maxUnlockedLevel: room.maxUnlockedLevel,
+    });
+    return { status: 200, body: { room: serialized } };
+  }
+
+  if (action === 'chat') {
+    const text = cleanString(body.text, 240);
+    if (!text) return { status: 400, body: { error: 'Empty message.' } };
+    const chatMsg: ChatMessageRecord = {
+      id: `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      senderId: member.id,
+      senderName: member.name,
+      heroId: member.heroId,
+      text,
+      timestamp: Date.now(),
+    };
+    appendChat(room, chatMsg);
+    await saveRoom(room);
+    await triggerRoomEvent(room.code, 'chat:message', { message: chatMsg });
+    return { status: 200, body: { message: chatMsg } };
+  }
+
+  return { status: 400, body: { error: 'Unknown room action.' } };
+}
+
+export async function handleApinatorAuth(
+  socketIdRaw: unknown,
+  channelNameRaw: unknown,
+  token: string | null
+): Promise<ApiResult> {
+  const key = process.env.APINATOR_KEY?.trim();
+  const secret = process.env.APINATOR_SECRET?.trim();
+  if (!key || !secret) {
+    return {
+      status: 503,
+      body: { error: 'Apinator server credentials are not configured (APINATOR_KEY / APINATOR_SECRET).' },
+    };
+  }
+  const socketId = typeof socketIdRaw === 'string' ? socketIdRaw.trim() : '';
+  const channelName = typeof channelNameRaw === 'string' ? channelNameRaw.trim() : '';
+  if (!/^[A-Za-z0-9._:-]{4,80}$/.test(socketId)) {
+    return { status: 400, body: { error: 'Invalid socket_id.' } };
+  }
+  const chMatch = channelName.match(/^presence-room-([A-Z0-9]{4,8})$/);
+  if (!chMatch) {
+    return { status: 403, body: { error: 'Channel not allowed.' } };
+  }
+  const code = chMatch[1];
+
+  const session = verifySessionToken(token);
+  if (!session || session.code !== code) {
+    return { status: 401, body: { error: 'Unauthorized channel subscription.' } };
+  }
+  const room = await getRoomByCode(code);
+  if (!room) {
+    return { status: 404, body: { error: 'Room not found.' } };
+  }
+  const member = room.members.find((m) => m.id === session.pid);
+  if (!member) {
+    return { status: 403, body: { error: 'Not a member of this room.' } };
+  }
+
+  const channelData = JSON.stringify({
+    user_id: member.id,
+    user_info: {
+      name: member.name,
+      heroId: member.heroId,
+      isHost: member.isHost,
+    },
+  });
+
+  const authResponse = authenticateChannel(secret, key, socketId, channelName, channelData);
+  return { status: 200, body: authResponse as unknown as Record<string, unknown> };
+}

@@ -8,11 +8,15 @@ export interface ParticleRig {
   dispose: () => void;
 }
 
-export function createParticleRig(textures: DioramaTextures): ParticleRig {
+export function createParticleRig(
+  textures: DioramaTextures,
+  options: { compact?: boolean } = {}
+): ParticleRig {
+  const compact = Boolean(options.compact);
   const group = new THREE.Group();
 
   // 1. Floating bioluminescent firefly motes / spores (cyan, lavender, soft pink, starlight white)
-  const moteCount = 150;
+  const moteCount = compact ? 70 : 110;
   const motePositions = new Float32Array(moteCount * 3);
   const moteBase = new Float32Array(moteCount * 3);
   const moteColors = new Float32Array(moteCount * 3);
@@ -66,7 +70,7 @@ export function createParticleRig(textures: DioramaTextures): ParticleRig {
   group.add(motes);
 
   // 2. Crisp gentle drifting snowfall across the floating island
-  const snowCount = 260;
+  const snowCount = compact ? 110 : 190;
   const snowPositions = new Float32Array(snowCount * 3);
   const snowSpeeds = new Float32Array(snowCount);
   const snowPhases = new Float32Array(snowCount);
@@ -97,7 +101,7 @@ export function createParticleRig(textures: DioramaTextures): ParticleRig {
   group.add(snow);
 
   // 3. Soft distant night starfield scattered behind the aurora sky
-  const starCount = 240;
+  const starCount = compact ? 120 : 180;
   const starPos = new Float32Array(starCount * 3);
   for (let i = 0; i < starCount; i++) {
     const theta = Math.random() * Math.PI * 2;
@@ -120,9 +124,19 @@ export function createParticleRig(textures: DioramaTextures): ParticleRig {
   const stars = new THREE.Points(starGeo, starMat);
   group.add(stars);
 
+  let frameParity = 0;
+  let snowDtAcc = 0;
+
   return {
     group,
     update: (elapsed: number, delta: number) => {
+      frameParity = (frameParity + 1) & 1;
+      snowDtAcc += Math.min(delta, 0.1);
+      if (compact && frameParity === 1) return;
+
+      const dt = Math.min(snowDtAcc, 0.15);
+      snowDtAcc = 0;
+
       // Gentle bobbing & orbit drift for bioluminescent motes
       const mArr = moteGeo.attributes.position.array as Float32Array;
       for (let i = 0; i < moteCount; i++) {
@@ -136,7 +150,6 @@ export function createParticleRig(textures: DioramaTextures): ParticleRig {
       // Diagonal snowfall recycle loop
       if (snow.visible) {
         const sArr = snowGeo.attributes.position.array as Float32Array;
-        const dt = Math.min(delta, 0.1);
         for (let i = 0; i < snowCount; i++) {
           const p = snowPhases[i];
           sArr[i * 3] += Math.sin(elapsed * 0.6 + p) * 0.18 * dt;
