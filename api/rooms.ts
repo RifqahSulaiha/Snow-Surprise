@@ -1,4 +1,4 @@
-import type { IncomingMessage, ServerResponse } from 'http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   checkRateLimit,
   extractBearerToken,
@@ -7,7 +7,7 @@ import {
   handleJoinRoom,
   isAllowedOrigin,
   listOpenRooms,
-} from '../lib/server-rooms';
+} from '../lib/server-rooms.js';
 
 type VercelReq = IncomingMessage & { body?: unknown; headers: IncomingMessage['headers'] };
 
@@ -92,7 +92,18 @@ export default async function handler(req: VercelReq, res: ServerResponse): Prom
     }
 
     sendJson(res, 405, { error: 'Method not allowed.' });
-  } catch {
-    sendJson(res, 500, { error: 'Room request failed.' });
+  } catch (err) {
+    const code = (err as { name?: string })?.name || 'Error';
+    console.error('Room API error:', code);
+    const isDbError = /Mongo|ServerSelection|Topology/i.test(code);
+    sendJson(
+      res,
+      isDbError ? 503 : 500,
+      {
+        error: isDbError
+          ? 'Database connection failed. Check MONGODB_URI and Atlas Network Access (allow 0.0.0.0/0).'
+          : 'Room request failed.',
+      }
+    );
   }
 }

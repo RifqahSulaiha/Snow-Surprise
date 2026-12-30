@@ -1,4 +1,4 @@
-import crypto from 'crypto';
+import crypto from 'node:crypto';
 import { MongoClient, Collection } from 'mongodb';
 import { Apinator, authenticateChannel } from '@apinator/server';
 
@@ -329,7 +329,10 @@ async function getRoomsCollection(): Promise<Collection<RoomRecord> | null> {
       maxPoolSize: 5,
       serverSelectionTimeoutMS: 5000,
     });
-    globalStore.__snowSurpriseMongoClientPromise = client.connect();
+    globalStore.__snowSurpriseMongoClientPromise = client.connect().catch((err) => {
+      globalStore.__snowSurpriseMongoClientPromise = undefined;
+      throw err;
+    });
   }
   const client = await globalStore.__snowSurpriseMongoClientPromise;
   const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';

@@ -1,10 +1,10 @@
-import type { IncomingMessage, ServerResponse } from 'http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
   checkRateLimit,
   extractBearerToken,
   handleApinatorAuth,
   isAllowedOrigin,
-} from '../../lib/server-rooms';
+} from '../../lib/server-rooms.js';
 
 type VercelReq = IncomingMessage & { body?: unknown; headers: IncomingMessage['headers'] };
 

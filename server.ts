@@ -14,7 +14,7 @@ import {
   isApinatorConfigured,
   isMongoConfigured,
   listOpenRooms,
-} from './lib/server-rooms';
+} from './lib/server-rooms.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -124,8 +124,15 @@ async function startServer() {
     try {
       const rooms = await listOpenRooms();
       res.json({ rooms });
-    } catch {
-      res.status(500).json({ error: 'Unable to list rooms.' });
+    } catch (err) {
+      const name = (err as { name?: string })?.name || 'Error';
+      console.error('Room list error:', name);
+      const isDbError = /Mongo|ServerSelection|Topology/i.test(name);
+      res.status(isDbError ? 503 : 500).json({
+        error: isDbError
+          ? 'Database connection failed. Check MONGODB_URI and Atlas Network Access (allow 0.0.0.0/0).'
+          : 'Unable to list rooms.',
+      });
     }
   });
 
@@ -146,8 +153,15 @@ async function startServer() {
       const token = extractBearerToken(req.headers.authorization);
       const result = await handleAuthenticatedRoomAction(action, body, token);
       res.status(result.status).json(result.body);
-    } catch {
-      res.status(500).json({ error: 'Room request failed.' });
+    } catch (err) {
+      const name = (err as { name?: string })?.name || 'Error';
+      console.error('Room action error:', name);
+      const isDbError = /Mongo|ServerSelection|Topology/i.test(name);
+      res.status(isDbError ? 503 : 500).json({
+        error: isDbError
+          ? 'Database connection failed. Check MONGODB_URI and Atlas Network Access (allow 0.0.0.0/0).'
+          : 'Room request failed.',
+      });
     }
   });
 
