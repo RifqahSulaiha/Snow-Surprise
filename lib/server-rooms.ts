@@ -304,10 +304,15 @@ export function serializeRoom(room: RoomRecord): PublicRoomSnapshot {
 }
 
 // ---------- Storage (MongoDB Atlas when MONGODB_URI is set, in-memory fallback for local preview) ----------
+const MONGO_RETRY_COOLDOWN_MS = 60_000;
+const isVercelProduction = () =>
+  Boolean(process.env.VERCEL && process.env.VERCEL_ENV === 'production');
+
 const globalStore = globalThis as typeof globalThis & {
   __snowSurpriseMongoClientPromise?: Promise<MongoClient>;
   __snowSurpriseMemoryRooms?: Map<string, RoomRecord>;
   __snowSurpriseMongoIndexesReady?: boolean;
+  __snowSurpriseMongoRetryAfter?: number;
 };
 
 function getMemoryRooms(): Map<string, RoomRecord> {
@@ -324,25 +329,50 @@ function getMemoryRooms(): Map<string, RoomRecord> {
 async function getRoomsCollection(): Promise<Collection<RoomRecord> | null> {
   const uri = process.env.MONGODB_URI?.trim();
   if (!uri) return null;
-  if (!globalStore.__snowSurpriseMongoClientPromise) {
-    const client = new MongoClient(uri, {
-      maxPoolSize: 5,
-      serverSelectionTimeoutMS: 5000,
-    });
-    globalStore.__snowSurpriseMongoClientPromise = client.connect().catch((err) => {
-      globalStore.__snowSurpriseMongoClientPromise = undefined;
+
+  // Avoid hammering an unreachable Atlas cluster on every 4-second lobby poll.
+  if (globalStore.__snowSurpriseMongoRetryAfter && Date.now() < globalStore.__snowSurpriseMongoRetryAfter) {
+    if (isVercelProduction()) {
+      const err = new Error('MongoDB temporarily unavailable');
+      err.name = 'MongoServerSelectionError';
       throw err;
-    });
+    }
+    return null;
   }
-  const client = await globalStore.__snowSurpriseMongoClientPromise;
-  const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';
-  const col = client.db(dbName).collection<RoomRecord>('rooms');
-  if (!globalStore.__snowSurpriseMongoIndexesReady) {
-    globalStore.__snowSurpriseMongoIndexesReady = true;
-    await col.createIndex({ code: 1 }, { unique: true }).catch(() => {});
-    await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+
+  try {
+    if (!globalStore.__snowSurpriseMongoClientPromise) {
+      const client = new MongoClient(uri, {
+        maxPoolSize: 5,
+        serverSelectionTimeoutMS: 3500,
+        connectTimeoutMS: 3500,
+      });
+      globalStore.__snowSurpriseMongoClientPromise = client.connect().catch(async (err) => {
+        globalStore.__snowSurpriseMongoClientPromise = undefined;
+        await client.close().catch(() => {});
+        throw err;
+      });
+    }
+    const client = await globalStore.__snowSurpriseMongoClientPromise;
+    globalStore.__snowSurpriseMongoRetryAfter = undefined;
+    const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';
+    const col = client.db(dbName).collection<RoomRecord>('rooms');
+    if (!globalStore.__snowSurpriseMongoIndexesReady) {
+      globalStore.__snowSurpriseMongoIndexesReady = true;
+      await col.createIndex({ code: 1 }, { unique: true }).catch(() => {});
+      await col.createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }).catch(() => {});
+    }
+    return col;
+  } catch (err) {
+    globalStore.__snowSurpriseMongoRetryAfter = Date.now() + MONGO_RETRY_COOLDOWN_MS;
+    const errName = (err as { name?: string })?.name || 'Error';
+    if (isVercelProduction()) {
+      console.warn(`MongoDB unreachable (${errName}); retrying in 60s.`);
+      throw err;
+    }
+    console.warn(`MongoDB unreachable in preview (${errName}); using in-memory room store for 60s.`);
+    return null;
   }
-  return col;
 }
 
 export async function listOpenRooms(): Promise<
