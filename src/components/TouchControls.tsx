@@ -44,6 +44,8 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
 
   useEffect(() => {
     if (!active) {
+      // The stick unmounts while inactive, so its pointerup never arrives.
+      pointerIdRef.current = null;
       lastVecRef.current = { x: 0, y: 0 };
       setKnob({ x: 0, y: 0 });
       bridgeRef.current?.setVirtualInput(0, 0, false);

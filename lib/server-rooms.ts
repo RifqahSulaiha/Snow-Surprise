@@ -7,6 +7,10 @@ export const VALID_HEROES = new Set<HeroId>(['lyra', 'kael', 'vex', 'torin']);
 export const MAX_ROOMS = 200;
 export const MAX_ROOM_MEMBERS = 4;
 const ROOM_TTL_MS = 6 * 60 * 60 * 1000;
+// Clients send a heartbeat every 20s; hidden tabs may be throttled to one per minute.
+const MEMBER_STALE_MS = 90_000;
+const CREATE_RATE_WINDOW_MS = 10 * 60_000;
+const CREATE_RATE_MAX_REQUESTS = 10;
 const API_RATE_WINDOW_MS = 60_000;
 const API_RATE_MAX_REQUESTS = 120;
 
@@ -198,23 +202,33 @@ export function isAllowedOrigin(
   }
 }
 
-const rateBuckets = new Map<string, { windowStart: number; count: number }>();
+type RateBuckets = Map<string, { windowStart: number; count: number }>;
+const rateBuckets: RateBuckets = new Map();
+const createRateBuckets: RateBuckets = new Map();
 
-export function checkRateLimit(ip: string): boolean {
+function consumeRate(buckets: RateBuckets, ip: string, windowMs: number, max: number): boolean {
   const now = Date.now();
   const safeIp = (ip || 'unknown').slice(0, 64);
-  const existing = rateBuckets.get(safeIp);
-  if (!existing || now - existing.windowStart >= API_RATE_WINDOW_MS) {
-    rateBuckets.set(safeIp, { windowStart: now, count: 1 });
+  const existing = buckets.get(safeIp);
+  if (!existing || now - existing.windowStart >= windowMs) {
+    buckets.set(safeIp, { windowStart: now, count: 1 });
     return true;
   }
   existing.count += 1;
-  if (rateBuckets.size > 5000) {
-    rateBuckets.forEach((v, k) => {
-      if (now - v.windowStart > API_RATE_WINDOW_MS * 2) rateBuckets.delete(k);
+  if (buckets.size > 5000) {
+    buckets.forEach((v, k) => {
+      if (now - v.windowStart > windowMs * 2) buckets.delete(k);
     });
   }
-  return existing.count <= API_RATE_MAX_REQUESTS;
+  return existing.count <= max;
+}
+
+export function checkRateLimit(ip: string): boolean {
+  return consumeRate(rateBuckets, ip, API_RATE_WINDOW_MS, API_RATE_MAX_REQUESTS);
+}
+
+export function checkCreateRateLimit(ip: string): boolean {
+  return consumeRate(createRateBuckets, ip, CREATE_RATE_WINDOW_MS, CREATE_RATE_MAX_REQUESTS);
 }
 
 // ---------- Input sanitizers ----------
@@ -388,9 +402,13 @@ export async function listOpenRooms(): Promise<
   }>
 > {
   const col = await getRoomsCollection();
+  const cutoff = Date.now() - MEMBER_STALE_MS;
   const docs = col
     ? await col
-        .find({ expiresAt: { $gt: new Date() } })
+        .find({
+          expiresAt: { $gt: new Date() },
+          members: { $elemMatch: { lastSeenAt: { $gt: cutoff } } },
+        })
         .sort({ updatedAt: -1 })
         .limit(50)
         .toArray()
@@ -399,13 +417,14 @@ export async function listOpenRooms(): Promise<
         .slice(0, 50);
 
   return docs
-    .filter((r) => r.members.length < r.maxMembers)
+    .map((r) => ({ ...r, members: r.members.filter((m) => m.lastSeenAt > cutoff) }))
+    .filter((r) => r.members.length > 0 && r.members.length < r.maxMembers)
     .map((r) => {
-      const host = r.members.find((m) => m.id === r.hostId);
+      const host = r.members.find((m) => m.id === r.hostId) ?? r.members[0];
       return {
         code: r.code,
         name: r.name,
-        hostName: host?.name ?? 'Host',
+        hostName: host.name,
         levelId: r.levelId,
         maxUnlockedLevel: r.maxUnlockedLevel,
         memberCount: r.members.length,
@@ -434,6 +453,60 @@ async function saveRoom(room: RoomRecord): Promise<void> {
     return;
   }
   getMemoryRooms().set(room.code, room);
+}
+
+// Saves only if nobody else has saved the room since it was read.
+async function saveRoomIfUnchanged(room: RoomRecord): Promise<boolean> {
+  const readAt = room.updatedAt;
+  room.updatedAt = Date.now();
+  room.expiresAt = new Date(Date.now() + ROOM_TTL_MS);
+  const col = await getRoomsCollection();
+  if (!col) return true;
+  const res = await col.replaceOne({ code: room.code, updatedAt: readAt }, room);
+  return res.matchedCount === 1;
+}
+
+async function touchMember(code: string, playerId: string): Promise<void> {
+  const col = await getRoomsCollection();
+  const expiresAt = new Date(Date.now() + ROOM_TTL_MS);
+  if (col) {
+    await col.updateOne(
+      { code, 'members.id': playerId },
+      { $set: { 'members.$.lastSeenAt': Date.now(), expiresAt } }
+    );
+    return;
+  }
+  const room = getMemoryRooms().get(code);
+  if (room) room.expiresAt = expiresAt;
+}
+
+async function deleteAbandonedRooms(): Promise<void> {
+  const cutoff = Date.now() - MEMBER_STALE_MS;
+  const col = await getRoomsCollection();
+  if (col) {
+    await col.deleteMany({
+      members: { $not: { $elemMatch: { lastSeenAt: { $gt: cutoff } } } },
+    });
+    return;
+  }
+  const memory = getMemoryRooms();
+  memory.forEach((r, code) => {
+    if (!r.members.some((m) => m.lastSeenAt > cutoff)) memory.delete(code);
+  });
+}
+
+// Removes members whose heartbeat stopped and hands the room to the next player if needed.
+function dropStaleMembers(room: RoomRecord): RoomMemberRecord[] {
+  const cutoff = Date.now() - MEMBER_STALE_MS;
+  const gone = room.members.filter((m) => m.lastSeenAt <= cutoff);
+  if (gone.length === 0) return gone;
+  room.members = room.members.filter((m) => m.lastSeenAt > cutoff);
+  for (const m of gone) appendChat(room, makeSystemMessage(`${m.name} disconnected.`));
+  if (room.members.length > 0 && !room.members.some((m) => m.id === room.hostId)) {
+    room.members[0].isHost = true;
+    room.hostId = room.members[0].id;
+  }
+  return gone;
 }
 
 async function deleteRoom(code: string): Promise<void> {
@@ -497,6 +570,7 @@ function appendChat(room: RoomRecord, msg: ChatMessageRecord): void {
 export type ApiResult = { status: number; body: Record<string, unknown> };
 
 export async function handleCreateRoom(body: Record<string, unknown>): Promise<ApiResult> {
+  await deleteAbandonedRooms();
   if ((await countRooms()) >= MAX_ROOMS) {
     return { status: 429, body: { error: 'Server room limit reached. Try again soon.' } };
   }
@@ -581,6 +655,11 @@ export async function handleJoinRoom(body: Record<string, unknown>): Promise<Api
   if (!room) {
     return { status: 404, body: { error: `Room "${code}" not found.` } };
   }
+  dropStaleMembers(room);
+  if (room.members.length === 0) {
+    await deleteRoom(code);
+    return { status: 404, body: { error: `Room "${code}" not found.` } };
+  }
   if (room.members.length >= room.maxMembers) {
     return { status: 409, body: { error: `Room "${code}" is full (${room.maxMembers}/${room.maxMembers}).` } };
   }
@@ -647,6 +726,10 @@ export async function handleAuthenticatedRoomAction(
   }
   const room = await getRoomByCode(session.code);
   if (!room) {
+    // During an outage the in-memory fallback is empty; don't tell players their room is gone.
+    if (Date.now() < (globalStore.__snowSurpriseMongoRetryAfter ?? 0)) {
+      return { status: 503, body: { error: 'Room storage is temporarily unavailable.' } };
+    }
     return { status: 404, body: { error: 'Room no longer exists.' } };
   }
   const member = room.members.find((m) => m.id === session.pid);
@@ -654,6 +737,15 @@ export async function handleAuthenticatedRoomAction(
     return { status: 403, body: { error: 'Player is not a member of this room.' } };
   }
   member.lastSeenAt = Date.now();
+
+  if (dropStaleMembers(room).length > 0 && (await saveRoomIfUnchanged(room))) {
+    await triggerRoomEvent(room.code, 'room:updated', { room: serializeRoom(room) });
+  }
+
+  if (action === 'heartbeat') {
+    await touchMember(room.code, member.id);
+    return { status: 200, body: { ok: true } };
+  }
 
   if (action === 'leave') {
     room.members = room.members.filter((m) => m.id !== member.id);

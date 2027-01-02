@@ -91,6 +91,8 @@ export default function App() {
   const [hud, setHud] = useState<GameplayHudSnapshot | null>(null);
   const audioRef = useRef<MysticAudioEngine | null>(null);
   const bridgeRef = useRef<EngineExternalBridge | null>(null);
+  const screenRef = useRef<Screen>(screen);
+  screenRef.current = screen;
   const prevRoomMemberIdsRef = useRef<Set<string>>(new Set());
   const activeLevelIdRef = useRef<number>(1);
   activeLevelIdRef.current = activeLevelId;
@@ -227,6 +229,7 @@ export default function App() {
         bridgeRef.current?.pushWorldEvent(evt);
       },
       onLevelRestart: (evt) => {
+        if (screenRef.current !== 'play') return;
         setPaused(false);
         setRoomPanelOpen(false);
         if (evt.levelId !== activeLevelIdRef.current) {
@@ -256,12 +259,16 @@ export default function App() {
         setMicError(err);
       },
     });
-    client.connect();
     return () => {
       client.dispose();
       mpRef.current = null;
     };
   }, [playSfx, startLevelLocal]);
+
+  // Solo players never need a realtime connection, so connect on first use.
+  useEffect(() => {
+    if (roomPanelOpen) mpRef.current?.connect();
+  }, [roomPanelOpen]);
 
   const handleLevelComplete = useCallback(
     (collected: GameplayHudSnapshot['collectedIds']) => {
@@ -307,9 +314,8 @@ export default function App() {
 
   const handlePlayerDied = useCallback(
     (cause: string, deathKind: 'death-crush' | 'death-blast' | 'death-fall') => {
-      if (room) {
-        mpRef.current?.sendPlayerDied(cause, deathKind);
-      }
+      if (!room || screenRef.current !== 'play') return;
+      mpRef.current?.sendPlayerDied(cause, deathKind);
     },
     [room]
   );
@@ -366,8 +372,10 @@ export default function App() {
     e.preventDefault();
     const t = hudChatInput.replace(/[\u0000-\u001F\u007F<>]/g, '').trim().slice(0, 240);
     if (!t) return;
-    mpRef.current?.sendChat(t);
-    setHudChatInput('');
+    if (mpRef.current?.sendChat(t)) {
+      setHudChatInput('');
+      setRoomError(null);
+    }
   };
 
   return (
@@ -1075,6 +1083,7 @@ export default function App() {
                   );
                 })}
               </div>
+              {roomError && <p className="px-3 py-1 text-[11px] text-rose-300">{roomError}</p>}
               <form onSubmit={handleHudChatSubmit} className="flex gap-1.5 border-t border-slate-400/15 p-2">
                 <input
                   type="text"
@@ -1348,7 +1357,11 @@ export default function App() {
         onStartRoom={(levelId) => mpRef.current?.startRoom(levelId)}
         onSetRoomLevel={(levelId) => mpRef.current?.setRoomLevel(levelId)}
         chat={chat}
-        onSendChat={(text) => mpRef.current?.sendChat(text)}
+        onSendChat={(text) => {
+          const sent = mpRef.current?.sendChat(text) ?? false;
+          if (sent) setRoomError(null);
+          return sent;
+        }}
         micEnabled={micEnabled}
         micMuted={micMuted}
         localSpeaking={localSpeaking}

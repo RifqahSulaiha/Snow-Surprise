@@ -4,6 +4,7 @@ import fs from 'fs';
 import express, { Request, Response, NextFunction } from 'express';
 import { createServer as createViteServer } from 'vite';
 import {
+  checkCreateRateLimit,
   checkRateLimit,
   extractBearerToken,
   handleApinatorAuth,
@@ -141,6 +142,10 @@ async function startServer() {
       const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
       const action = typeof body.action === 'string' ? body.action : '';
       if (action === 'create') {
+        if (!checkCreateRateLimit(getClientIp(req))) {
+          res.status(429).json({ error: 'Too many rooms created. Please wait a few minutes.' });
+          return;
+        }
         const result = await handleCreateRoom(body);
         res.status(result.status).json(result.body);
         return;
