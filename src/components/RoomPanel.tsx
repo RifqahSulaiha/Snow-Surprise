@@ -21,6 +21,7 @@ import {
   getApiBaseUrl,
   isApinatorKeyConfigured,
 } from '../game/multiplayer';
+import { createRateLimiter } from '../game/rateLimit';
 import { HeroPreview3D } from './HeroPreview3D';
 
 function sanitizeText(input: string, maxLen: number): string {
@@ -33,6 +34,9 @@ function sanitizeRoomName(input: string): string {
     .replace(/[^a-zA-Z0-9 _'-]/g, '')
     .slice(0, 32);
 }
+
+const ROOM_LIST_POLL_MS = 10_000;
+const roomListLimiter = createRateLimiter(3, 10_000);
 
 interface OpenRoomListing {
   code: string;
@@ -71,7 +75,7 @@ interface RoomPanelProps {
   onStartRoom: (levelId: number) => void;
   onSetRoomLevel: (levelId: number) => void;
   chat: ChatMessage[];
-  onSendChat: (text: string) => void;
+  onSendChat: (text: string) => boolean;
   micEnabled: boolean;
   micMuted: boolean;
   localSpeaking: boolean;
@@ -132,7 +136,14 @@ export function RoomPanel({
     }
   };
 
-  const fetchRooms = async () => {
+  const fetchRooms = async (manual = false) => {
+    if (!roomListLimiter.tryAcquire()) {
+      if (manual) {
+        const secs = Math.ceil(roomListLimiter.retryAfterMs() / 1000);
+        setRoomsFetchError(`List is up to date. Refresh again in ${secs}s.`);
+      }
+      return;
+    }
     try {
       const res = await fetch(`${getApiBaseUrl()}/api/rooms`);
       if (!res.ok) {
@@ -157,7 +168,9 @@ export function RoomPanel({
   useEffect(() => {
     if (open && !room) {
       fetchRooms();
-      const id = window.setInterval(fetchRooms, 4000);
+      const id = window.setInterval(() => {
+        if (!document.hidden) fetchRooms();
+      }, ROOM_LIST_POLL_MS);
       return () => window.clearInterval(id);
     }
   }, [open, room]);
@@ -193,8 +206,7 @@ export function RoomPanel({
     e.preventDefault();
     const trimmed = sanitizeText(chatInput, 240);
     if (!trimmed) return;
-    onSendChat(trimmed);
-    setChatInput('');
+    if (onSendChat(trimmed)) setChatInput('');
   };
 
   return (
@@ -278,7 +290,7 @@ export function RoomPanel({
               type="button"
               onClick={() => {
                 onRetryConnection?.();
-                fetchRooms();
+                fetchRooms(true);
               }}
               className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-300/40 bg-amber-400/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-400/25"
             >
@@ -455,7 +467,7 @@ export function RoomPanel({
                 </h3>
                 <button
                   type="button"
-                  onClick={fetchRooms}
+                  onClick={() => fetchRooms(true)}
                   className="inline-flex items-center gap-1 text-xs text-slate-400 hover:text-white"
                 >
                   <RefreshCw className="h-3 w-3" />
@@ -527,6 +539,11 @@ export function RoomPanel({
           <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 overflow-y-auto p-3 sm:gap-4 sm:p-5 md:grid-cols-5">
             {/* Left: Members & Controls */}
             <div className="flex flex-col gap-3 md:col-span-2">
+              {error && (
+                <div role="alert" className="rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
+                  {error}
+                </div>
+              )}
               <div className="flex items-center justify-between rounded-xl border border-cyan-400/30 bg-[#061126] px-3.5 py-2.5">
                 <div className="min-w-0">
                   <div className="truncate text-xs font-semibold text-white">

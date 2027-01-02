@@ -5,6 +5,7 @@ import {
   PresenceChannel,
 } from '@apinator/client';
 import { HeroId } from './characters';
+import { createRateLimiter, shouldBroadcastState } from './rateLimit';
 
 export type RealtimeConnectionStatus =
   | 'connecting'
@@ -121,6 +122,22 @@ const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
 };
 
+const HEARTBEAT_MS = 20_000;
+const HERO_UPDATE_DELAY_MS = 400;
+const SERVER_BACKOFF_MS = 15_000;
+
+// Kept below the server's per-IP limits so normal play never reaches them.
+const apiLimiter = createRateLimiter(30, 60_000);
+const createLimiter = createRateLimiter(3, 60_000);
+const joinLimiter = createRateLimiter(6, 60_000);
+const chatLimiter = createRateLimiter(5, 10_000);
+// Dropping these would strand a player or lose progress, so they are never limited here.
+const ESSENTIAL_ACTIONS = new Set(['heartbeat', 'complete']);
+
+function waitMessage(ms: number): string {
+  return `Too many requests. Try again in ${Math.max(1, Math.ceil(ms / 1000))}s.`;
+}
+
 const VALID_HERO_IDS = new Set<HeroId>(['lyra', 'kael', 'vex', 'torin']);
 const VALID_ANIMS = new Set([
   'idle',
@@ -232,7 +249,10 @@ export class MultiplayerClient {
   private callbacks: MultiplayerCallbacks = {};
   private actionPending: 'create' | 'join' | null = null;
   private presenceIds = new Set<string>();
-  private lastStateBroadcastAt = 0;
+  private lastStateBroadcast: { key: string; at: number } | null = null;
+  private heartbeatTimer: number | null = null;
+  private heroTimer: number | null = null;
+  private serverBlockedUntil = 0;
 
   // Real WebRTC Voice Chat state
   private localStream: MediaStream | null = null;
@@ -360,6 +380,16 @@ export class MultiplayerClient {
     status: number;
     data: Record<string, unknown>;
   }> {
+    const action = String(payload.action);
+    if (!ESSENTIAL_ACTIONS.has(action)) {
+      const limiter =
+        action === 'create' ? createLimiter : action === 'join' ? joinLimiter : apiLimiter;
+      const blockedMs = this.serverBlockedUntil - Date.now();
+      if (blockedMs > 0 || !limiter.tryAcquire()) {
+        const error = waitMessage(Math.max(blockedMs, limiter.retryAfterMs()));
+        return { ok: false, status: 429, data: { error } };
+      }
+    }
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.sessionToken) {
       headers.Authorization = `Bearer ${this.sessionToken}`;
@@ -369,6 +399,7 @@ export class MultiplayerClient {
       headers,
       body: JSON.stringify(payload),
     });
+    if (res.status === 429) this.serverBlockedUntil = Date.now() + SERVER_BACKOFF_MS;
     let data: Record<string, unknown> = {};
     try {
       const json = await res.json();
@@ -380,6 +411,42 @@ export class MultiplayerClient {
     }
     return { ok: res.ok, status: res.status, data };
   }
+
+  private startPresence(): void {
+    this.stopPresence();
+    this.heartbeatTimer = window.setInterval(this.sendHeartbeat, HEARTBEAT_MS);
+    document.addEventListener('visibilitychange', this.handleVisibility);
+    window.addEventListener('pagehide', this.handlePageHide);
+  }
+
+  private stopPresence(): void {
+    if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
+    if (this.heroTimer !== null) window.clearTimeout(this.heroTimer);
+    this.heartbeatTimer = null;
+    this.heroTimer = null;
+    document.removeEventListener('visibilitychange', this.handleVisibility);
+    window.removeEventListener('pagehide', this.handlePageHide);
+  }
+
+  private handleVisibility = (): void => {
+    if (!document.hidden) this.sendHeartbeat();
+  };
+
+  private handlePageHide = (): void => this.leaveRoom();
+
+  private sendHeartbeat = async (): Promise<void> => {
+    const token = this.sessionToken;
+    if (!token) return;
+    try {
+      const { status } = await this.apiPost({ action: 'heartbeat' });
+      if ([401, 403, 404].includes(status) && this.sessionToken === token) {
+        this.leaveRoom();
+        this.callbacks.onRoomError?.('You were disconnected from the room. Join again to continue.');
+      }
+    } catch {
+      // Offline: the next heartbeat retries
+    }
+  };
 
   private unsubscribeCurrentChannel(): void {
     if (this.channel) {
@@ -709,6 +776,7 @@ export class MultiplayerClient {
       this.selfId = String(data.playerId || '');
       this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
       this.room = data.room as RoomSnapshot;
+      this.startPresence();
       if (Array.isArray(data.chat)) {
         this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
       }
@@ -751,6 +819,7 @@ export class MultiplayerClient {
       this.selfId = String(data.playerId || '');
       this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
       this.room = data.room as RoomSnapshot;
+      this.startPresence();
       if (Array.isArray(data.chat)) {
         this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
       }
@@ -770,8 +839,10 @@ export class MultiplayerClient {
 
   public leaveRoom(): void {
     const token = this.sessionToken;
+    this.stopPresence();
     this.unsubscribeCurrentChannel();
-    this.closeAllPeers();
+    this.disableMic();
+    this.lastStateBroadcast = null;
     this.room = null;
     this.sessionToken = null;
     delete sharedAuthHeaders.Authorization;
@@ -784,6 +855,7 @@ export class MultiplayerClient {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ action: 'leave' }),
+        keepalive: true, // Must still be delivered when the tab is closing
       }).catch(() => {});
     }
   }
@@ -818,19 +890,28 @@ export class MultiplayerClient {
   public updateHero(heroId: HeroId): void {
     this.selfHero = heroId;
     if (!this.room || !this.sessionToken) return;
-    this.apiPost({ action: 'hero', heroId })
-      .then(({ ok, data }) => {
-        if (ok && data.room) {
-          this.room = data.room as RoomSnapshot;
-          this.callbacks.onRoomUpdate?.(this.room, this.selfId);
-        }
-      })
-      .catch(() => {});
+    if (this.heroTimer !== null) window.clearTimeout(this.heroTimer);
+    this.heroTimer = window.setTimeout(() => {
+      this.heroTimer = null;
+      this.apiPost({ action: 'hero', heroId })
+        .then(({ ok, data }) => {
+          if (ok && data.room) {
+            this.room = data.room as RoomSnapshot;
+            this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+          }
+        })
+        .catch(() => {});
+    }, HERO_UPDATE_DELAY_MS);
   }
 
-  public sendChat(text: string): void {
+  // Returns false when the message was not sent, so the input can keep the text.
+  public sendChat(text: string): boolean {
     const cleaned = cleanText(text, 240);
-    if (!cleaned || !this.room || !this.selfId) return;
+    if (!cleaned || !this.room || !this.selfId) return false;
+    if (!chatLimiter.tryAcquire()) {
+      this.callbacks.onRoomError?.(waitMessage(chatLimiter.retryAfterMs()));
+      return false;
+    }
     const optimistic: ChatMessage = {
       id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       senderId: this.selfId,
@@ -844,14 +925,12 @@ export class MultiplayerClient {
     if (this.sessionToken) {
       this.apiPost({ action: 'chat', text: cleaned }).catch(() => {});
     }
+    return true;
   }
 
   public sendPlayerState(state: NonNullable<RemotePlayerSnapshot['state']>): void {
     if (!this.room || !this.selfId) return;
-    const now = performance.now();
-    if (now - this.lastStateBroadcastAt < 120) return; // ~8 updates/sec free-tier rate
-    this.lastStateBroadcastAt = now;
-    this.triggerClientEvent('client-player-state', {
+    const payload = {
       playerId: this.selfId,
       name: this.selfName,
       x: Math.round(state.x * 100) / 100,
@@ -864,7 +943,12 @@ export class MultiplayerClient {
       anim: state.anim,
       speaking: this.isSpeaking(),
       heroId: this.selfHero,
-    });
+    };
+    const key = JSON.stringify(payload);
+    const now = performance.now();
+    if (!shouldBroadcastState(this.lastStateBroadcast, key, now)) return;
+    this.lastStateBroadcast = { key, at: now };
+    this.triggerClientEvent('client-player-state', payload);
   }
 
   public sendShoot(shot: Omit<RemoteShotEvent, 'playerId'>): void {
@@ -930,6 +1014,7 @@ export class MultiplayerClient {
       return;
     }
     this.micError = null;
+    const session = this.sessionToken;
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw new Error('Microphone access is not supported in this browser.');
@@ -942,6 +1027,11 @@ export class MultiplayerClient {
         },
         video: false,
       });
+      // The player may have left while the permission prompt was open.
+      if (this.disposed || !session || this.sessionToken !== session) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       this.localStream = stream;
       this.micEnabled = true;
       this.micMuted = false;
@@ -1185,6 +1275,7 @@ export class MultiplayerClient {
 
   public dispose(): void {
     this.disposed = true;
+    this.stopPresence();
     this.unsubscribeCurrentChannel();
     if (this.client && this.stateHandler) {
       this.client.unbind('state_change', this.stateHandler);

@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import {
+  checkCreateRateLimit,
   checkRateLimit,
   extractBearerToken,
   handleAuthenticatedRoomAction,
@@ -76,6 +77,10 @@ export default async function handler(req: VercelReq, res: ServerResponse): Prom
       const body = await readJsonBody(req);
       const action = typeof body.action === 'string' ? body.action : '';
       if (action === 'create') {
+        if (!checkCreateRateLimit(ip)) {
+          sendJson(res, 429, { error: 'Too many rooms created. Please wait a few minutes.' });
+          return;
+        }
         const result = await handleCreateRoom(body);
         sendJson(res, result.status, result.body);
         return;
