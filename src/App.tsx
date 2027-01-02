@@ -13,10 +13,13 @@ import {
   Radio,
   RotateCcw,
   Send,
+  Settings,
   Shield,
   Skull,
   Snowflake,
   Sparkles,
+  Star,
+  Timer,
   Users,
   Volume2,
   VolumeX,
@@ -27,7 +30,9 @@ import {
   GameplayHudSnapshot,
   ShowcaseSelection,
 } from './components/GameCanvas';
+import { PlayerNameGate } from './components/PlayerNameGate';
 import { RoomPanel } from './components/RoomPanel';
+import { SettingsDrawer } from './components/SettingsDrawer';
 import { TouchControls } from './components/TouchControls';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PWAInstallButton } from './components/PWAInstallButton';
@@ -53,11 +58,16 @@ import {
 } from './game/multiplayer';
 import {
   CampaignSaveData,
+  GraphicsQuality,
+  computeLevelStars,
+  formatRunTime,
+  generateDeviceId,
   getCampaignProgressPercent,
   getWorldCompletedCount,
   getWorldProgressPercent,
   loadCampaignSave,
   recordLevelCompletion,
+  recordLevelStats,
   saveCampaignData,
 } from './game/save';
 import { GameSfx, MysticAudioEngine } from './diorama/audio';
@@ -80,6 +90,14 @@ export default function App() {
   const [levelRunId, setLevelRunId] = useState<number>(0);
   const [paused, setPaused] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [inviteJoinCode, setInviteJoinCode] = useState<string>('');
+  const [lastRunStats, setLastRunStats] = useState<{
+    elapsedMs: number;
+    deaths: number;
+    stars: 1 | 2 | 3;
+    isNewBestTime: boolean;
+  } | null>(null);
 
   const [showcase, setShowcase] = useState<ShowcaseSelection>({
     kind: 'hero',
@@ -87,6 +105,17 @@ export default function App() {
     anim: 'idle',
   });
   const [showcaseView, setShowcaseView] = useState<'3d' | 'sheet'>('3d');
+  const [showcaseExpression, setShowcaseExpression] = useState<string | null>(null);
+  const showcaseExprTimerRef = useRef<number | null>(null);
+  const handleShowcaseReaction = useCallback((expr: string) => {
+    const label = expr.charAt(0).toUpperCase() + expr.slice(1);
+    setShowcase((prev) =>
+      prev.anim.startsWith('death-') || prev.anim === 'defeat' ? { ...prev, anim: 'idle' } : prev
+    );
+    setShowcaseExpression(label);
+    if (showcaseExprTimerRef.current !== null) window.clearTimeout(showcaseExprTimerRef.current);
+    showcaseExprTimerRef.current = window.setTimeout(() => setShowcaseExpression(null), 1350);
+  }, []);
 
   const [hud, setHud] = useState<GameplayHudSnapshot | null>(null);
   const audioRef = useRef<MysticAudioEngine | null>(null);
@@ -107,9 +136,15 @@ export default function App() {
   const [room, setRoom] = useState<RoomSnapshot | null>(null);
   const [selfId, setSelfId] = useState<string | null>(null);
   const [roomError, setRoomError] = useState<string | null>(null);
+  const [passwordChallenge, setPasswordChallenge] = useState<{
+    roomName: string;
+    roomCode?: string;
+    error: string;
+  } | null>(null);
   const [roomPending, setRoomPending] = useState<'create' | 'join' | null>(null);
   const [chat, setChat] = useState<ChatMessage[]>([]);
-  const [playerName, setPlayerName] = useState('Explorer');
+  const playerName = save.player.playerName ?? '';
+  const [deviceId] = useState<string>(() => save.player.deviceId || generateDeviceId());
   const [micEnabled, setMicEnabled] = useState(false);
   const [micMuted, setMicMuted] = useState(false);
   const [localSpeaking, setLocalSpeaking] = useState(false);
@@ -117,12 +152,53 @@ export default function App() {
 
   useEffect(() => {
     const engine = new MysticAudioEngine();
+    engine.setMusicVolume(save.player.musicVolume ?? 0.7);
+    engine.setSfxVolume(save.player.sfxVolume ?? 0.9);
     audioRef.current = engine;
     return () => {
       engine.dispose();
       audioRef.current = null;
     };
   }, []);
+
+  // Auto-open Join Room if opened via shareable ?room=CODE invite link
+  useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const code = (params.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+      if (code.length >= 4) {
+        setInviteJoinCode(code);
+        setRoomPanelOpen(true);
+      }
+    } catch {
+      // Ignore malformed query string
+    }
+  }, []);
+
+  const preRoomSoundRef = useRef<boolean | null>(null);
+  const inRoomRef = useRef(false);
+
+  useEffect(() => {
+    const engine = audioRef.current;
+    if (!engine) return;
+    const isInRoom = Boolean(room);
+    if (isInRoom && !inRoomRef.current) {
+      preRoomSoundRef.current = engine.isRunning();
+      engine.setRoomAudioMode(true);
+      if (!engine.isRunning()) {
+        engine.start();
+        setSoundEnabled(true);
+      }
+    } else if (!isInRoom && inRoomRef.current) {
+      engine.setRoomAudioMode(false);
+      if (preRoomSoundRef.current === false && engine.isRunning()) {
+        engine.stop();
+        setSoundEnabled(false);
+      }
+      preRoomSoundRef.current = null;
+    }
+    inRoomRef.current = isInRoom;
+  }, [room]);
 
   const playSfx = useCallback((kind: GameSfx) => {
     audioRef.current?.playSfx(kind);
@@ -190,8 +266,10 @@ export default function App() {
           prevRoomMemberIdsRef.current.clear();
           bridgeRef.current?.clearRemotePlayers();
           setChat([]);
+          setChatDrawerOpen(false);
         } else {
           setRoomError(null);
+          setPasswordChallenge(null);
           const nextIds = new Set(nextRoom.members.map((m) => m.id));
           prevRoomMemberIdsRef.current.forEach((oldId) => {
             if (!nextIds.has(oldId)) {
@@ -212,6 +290,10 @@ export default function App() {
         startLevelLocal(levelId);
       },
       onRoomError: (msg) => setRoomError(msg),
+      onPasswordRequired: (info) => {
+        setRoomError(null);
+        setPasswordChallenge(info);
+      },
       onPendingChange: (p) => setRoomPending(p),
       onChatHistory: (msgs) => setChat(msgs),
       onChatMessage: (msg) => {
@@ -271,9 +353,29 @@ export default function App() {
   }, [roomPanelOpen]);
 
   const handleLevelComplete = useCallback(
-    (collected: GameplayHudSnapshot['collectedIds']) => {
+    (
+      collected: GameplayHudSnapshot['collectedIds'],
+      runStats: { elapsedMs: number; deaths: number }
+    ) => {
       const lvl = getLevelById(activeLevelId);
       if (!lvl) return;
+
+      const collectiblesCount =
+        collected.snowflakes.length + collected.gems.length + collected.stars.length;
+      const earnedStars = computeLevelStars(
+        runStats.elapsedMs / 1000,
+        Boolean(lvl.guardianId),
+        runStats.deaths,
+        collectiblesCount
+      );
+      const prevBest = save.levelStats?.[String(activeLevelId)];
+      const isNewBestTime = !prevBest || runStats.elapsedMs < prevBest.bestTimeMs;
+      setLastRunStats({
+        elapsedMs: runStats.elapsedMs,
+        deaths: runStats.deaths,
+        stars: earnedStars,
+        isNewBestTime,
+      });
 
       setSave((prev) => {
         let next = recordLevelCompletion(prev, activeLevelId);
@@ -290,6 +392,8 @@ export default function App() {
             ),
           },
         };
+        const recorded = recordLevelStats(next, activeLevelId, runStats.elapsedMs, earnedStars);
+        next = recorded.next;
         saveCampaignData(next);
         return next;
       });
@@ -309,7 +413,7 @@ export default function App() {
         setScreen('level-complete');
       }
     },
-    [activeLevelId, playSfx, room]
+    [activeLevelId, playSfx, room, save.levelStats]
   );
 
   const handlePlayerDied = useCallback(
@@ -335,13 +439,18 @@ export default function App() {
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      if (e.key === 'Escape' && screen === 'play' && !roomPanelOpen) {
+      if (e.key !== 'Escape' || roomPanelOpen || settingsOpen) return;
+      if (screen === 'play') {
         setPaused((p) => !p);
+      } else if (screen === 'levels') {
+        setScreen('worlds');
+      } else if (screen === 'worlds' || screen === 'characters') {
+        setScreen('menu');
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [screen, roomPanelOpen]);
+  }, [screen, roomPanelOpen, settingsOpen]);
 
   const activeLevel = getLevelById(activeLevelId);
   const selectedWorld = getWorldById(selectedWorldId);
@@ -393,7 +502,8 @@ export default function App() {
         showcase={showcase}
         activeLevel={activeLevel}
         paused={paused}
-        renderPaused={roomPanelOpen}
+        renderPaused={roomPanelOpen || settingsOpen}
+        graphicsQuality={save.player.graphicsQuality ?? 'high'}
         levelRunId={levelRunId}
         bridgeRef={bridgeRef}
         onHudUpdate={setHud}
@@ -403,19 +513,31 @@ export default function App() {
         onLocalShoot={(sh) => mpRef.current?.sendShoot(sh)}
         onLocalWorldEvent={(kind, id, value) => mpRef.current?.sendWorldEvent(kind, id, value)}
         onSfx={playSfx}
+        onShowcaseReaction={handleShowcaseReaction}
       />
 
-      {/* Global Top Sound Toggle */}
+      {/* Global Top Sound & Settings Controls */}
       {screen !== 'play' && (
-        <button
-          type="button"
-          onClick={toggleSound}
-          aria-label="Toggle sound"
-          className="fixed right-6 top-6 z-30 inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-300/40 hover:text-white"
-        >
-          {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-          <span>{soundEnabled ? 'Sound On' : 'Sound Off'}</span>
-        </button>
+        <div className="fixed right-6 top-6 z-30 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true)}
+            aria-label="Open settings"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-300/40 hover:text-white"
+          >
+            <Settings className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Settings</span>
+          </button>
+          <button
+            type="button"
+            onClick={toggleSound}
+            aria-label="Toggle sound"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/20 bg-[#091226]/90 px-3 py-2 text-xs font-medium text-slate-200 transition-colors hover:border-cyan-300/40 hover:text-white"
+          >
+            {soundEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            <span>{soundEnabled ? 'Sound On' : 'Sound Off'}</span>
+          </button>
+        </div>
       )}
 
       {/* ======================== 1. MAIN MENU ======================== */}
@@ -423,13 +545,13 @@ export default function App() {
         <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-10">
           <div className="max-w-lg">
             <h1 className="font-display text-4xl font-semibold tracking-wide text-white drop-shadow-[0_4px_18px_rgba(4,9,24,0.85)] sm:text-5xl">
-              Snow Surprise
+              Pepelo-Snowy Adventure
             </h1>
             <p className="mt-2 text-sm text-cyan-100/85">
               4 Worlds · 20 Brutal Levels · Crushing Walls · Live Multiplayer & Voice
             </p>
             <div className="mt-3 text-xs text-slate-300/80 tabular-nums">
-              Progress: {save.campaign.completedLevels.length} / {CAMPAIGN_CONFIG.totalLevels} levels ({campaignPct}%) · Hero: {currentHero.name} · Crystals: {crystalsRestored} / 4
+              Player: <span className="font-medium text-cyan-200">{playerName || '—'}</span> · Progress: {save.campaign.completedLevels.length} / {CAMPAIGN_CONFIG.totalLevels} levels ({campaignPct}%) · Hero: {currentHero.name} · Crystals: {crystalsRestored} / 4
             </div>
           </div>
 
@@ -477,17 +599,30 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setScreen('characters')}
+              onClick={() => {
+                setShowcaseView('3d');
+                setShowcase({ kind: 'hero', id: save.player.selectedHero, anim: 'idle' });
+                setScreen('characters');
+              }}
               className="inline-flex items-center gap-2 rounded-xl border border-slate-300/25 bg-[#091226]/92 px-4 py-3 text-sm font-medium text-slate-100 transition-colors hover:border-violet-300/50 hover:text-white whitespace-nowrap"
             >
               <Shield className="h-4 w-4 text-violet-300" />
               <span>Characters & Guardians</span>
             </button>
 
-            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-300/20 bg-[#091226]/90 px-4 py-3 text-sm font-medium text-slate-300 whitespace-nowrap">
-              <Users className="h-4 w-4 text-cyan-300/80" />
-              <span>{room ? `Room ${room.code}` : '1P Solo Only'}</span>
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                if (room) {
+                  mpRef.current?.leaveRoom();
+                }
+                startLevelLocal(save.campaign.currentLevel);
+              }}
+              className="inline-flex items-center gap-2 rounded-xl border border-cyan-300/35 bg-[#091226]/92 px-4 py-3 text-sm font-medium text-cyan-100 transition-colors hover:border-cyan-300 hover:bg-[#0d1d3a] whitespace-nowrap"
+            >
+              <Users className="h-4 w-4 text-cyan-300/90" />
+              <span>1P Solo</span>
+            </button>
 
             <PWAInstallButton />
           </div>
@@ -496,8 +631,8 @@ export default function App() {
 
       {/* ======================== 2. CHARACTERS & GUARDIANS 3D STUDIO ======================== */}
       {screen === 'characters' && (
-        <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-6 sm:p-8">
-          <div className="pointer-events-auto flex items-center justify-between gap-4 pr-28">
+        <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4 sm:p-6">
+          <div className="pointer-events-auto flex items-center justify-between gap-3 pr-24 sm:pr-44">
             <button
               type="button"
               onClick={() => setScreen('menu')}
@@ -507,13 +642,13 @@ export default function App() {
               <span>Back to Menu</span>
             </button>
 
-            <div className="flex items-center gap-4">
+            <div className="flex items-center gap-3">
               {showcase.kind === 'hero' && (
                 <div className="flex items-center gap-1 rounded-lg border border-slate-400/20 bg-[#091226]/92 p-1">
                   <button
                     type="button"
                     onClick={() => setShowcaseView('3d')}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       showcaseView === '3d'
                         ? 'bg-cyan-400 text-slate-950'
                         : 'text-slate-300 hover:text-white'
@@ -524,31 +659,33 @@ export default function App() {
                   <button
                     type="button"
                     onClick={() => setShowcaseView('sheet')}
-                    className={`rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       showcaseView === 'sheet'
                         ? 'bg-cyan-400 text-slate-950'
                         : 'text-slate-300 hover:text-white'
                     }`}
                   >
-                    Turnaround Sheet
+                    Sheet
                   </button>
                 </div>
               )}
-              <div className="hidden text-right sm:block">
-                <h2 className="font-display text-xl font-medium text-white">
+              <div className="hidden text-right md:block">
+                <h2 className="font-display text-lg font-medium text-white">
                   Characters & Guardians
                 </h2>
-                <p className="text-xs text-slate-300/80">
+                <p className="text-[11px] text-slate-300/85">
                   {showcase.kind === 'hero' && showcaseView === 'sheet'
                     ? 'Front · Side · Back · 3/4 Pose'
-                    : 'Drag to rotate 3D model'}
+                    : showcaseExpression
+                      ? `Reaction: ${showcaseExpression} · Tap again!`
+                      : 'Tap character to animate · Drag to rotate'}
                 </p>
               </div>
             </div>
           </div>
 
           {showcaseHero && showcaseView === 'sheet' && (
-            <div className="pointer-events-auto my-4 flex min-h-0 flex-1 items-center justify-center rounded-2xl border border-slate-400/20 bg-[#050b19]/92 p-3 sm:p-5">
+            <div className="pointer-events-auto my-3 flex min-h-0 flex-1 items-center justify-center rounded-2xl border border-slate-400/20 bg-[#050b19]/92 p-3 sm:p-5">
               <img
                 src={showcaseHero.turnaroundUrl}
                 alt={`${showcaseHero.name} character turnaround reference sheet`}
@@ -558,17 +695,21 @@ export default function App() {
             </div>
           )}
 
-          <div className="pointer-events-auto mx-auto flex w-full max-w-5xl flex-col gap-3 rounded-2xl border border-slate-400/20 bg-[#091226]/94 p-4 sm:p-5">
-            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-400/15 pb-3">
+          <div className="pointer-events-auto mx-auto flex max-h-[36dvh] w-full max-w-5xl flex-col gap-2 overflow-y-auto rounded-2xl border border-slate-400/20 bg-[#091226]/92 p-3 sm:p-3.5 backdrop-blur-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-400/15 pb-2">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="mr-1.5 text-xs text-slate-400">Heroes:</span>
+                <span className="mr-1 text-xs text-slate-400">Heroes:</span>
                 {HERO_ROSTER.map((h) => {
                   const active = showcase.kind === 'hero' && showcase.id === h.id;
                   return (
                     <button
                       key={h.id}
                       type="button"
-                      onClick={() => setShowcase({ kind: 'hero', id: h.id, anim: 'idle' })}
+                      onClick={() => {
+                        setShowcaseView('3d');
+                        setShowcase({ kind: 'hero', id: h.id, anim: 'idle' });
+                        window.setTimeout(() => bridgeRef.current?.triggerShowcaseReaction(), 80);
+                      }}
                       className={`inline-flex items-center gap-2 rounded-lg py-1 pl-1 pr-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                         active
                           ? 'bg-cyan-400/25 text-cyan-100 ring-1 ring-cyan-400/50'
@@ -598,6 +739,7 @@ export default function App() {
                       onClick={() => {
                         setShowcaseView('3d');
                         setShowcase({ kind: 'guardian', id: g.id, anim: 'idle' });
+                        window.setTimeout(() => bridgeRef.current?.triggerShowcaseReaction(), 80);
                       }}
                       className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                         active
@@ -663,8 +805,18 @@ export default function App() {
                 <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
+                    onClick={() => {
+                      if (showcaseView === 'sheet') setShowcaseView('3d');
+                      bridgeRef.current?.triggerShowcaseReaction();
+                    }}
+                    className="rounded-lg border border-cyan-300/35 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-100 transition-colors hover:bg-cyan-500/25 whitespace-nowrap"
+                  >
+                    {showcaseExpression ? `${showcaseExpression}!` : 'Animate'}
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => handleHeroChange(showcaseHero.id)}
-                    className={`rounded-lg px-4 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                    className={`rounded-lg px-3.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
                       save.player.selectedHero === showcaseHero.id
                         ? 'bg-cyan-400/20 text-cyan-200 border border-cyan-400/40'
                         : 'bg-cyan-400 text-slate-950 hover:bg-cyan-300'
@@ -679,7 +831,7 @@ export default function App() {
             )}
 
             {showcaseGuardian && (
-              <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+              <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                 <div className="max-w-2xl">
                   <div className="flex items-baseline gap-2.5">
                     <h3 className="font-display text-lg font-medium text-white">
@@ -698,16 +850,25 @@ export default function App() {
                     Encounter: {showcaseGuardian.signatureMechanic} · Reward: {showcaseGuardian.crystalReward}
                   </p>
                 </div>
-                <button
-                  type="button"
-                  disabled={!save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)}
-                  onClick={() => startLevel(showcaseGuardian.levelId)}
-                  className="rounded-lg bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 transition-colors hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  {save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)
-                    ? `Challenge Level ${showcaseGuardian.levelId}`
-                    : `Unlock at Level ${showcaseGuardian.levelId}`}
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => bridgeRef.current?.triggerShowcaseReaction()}
+                    className="rounded-lg border border-violet-300/35 bg-violet-500/15 px-3 py-1.5 text-xs font-medium text-violet-100 transition-colors hover:bg-violet-500/25 whitespace-nowrap"
+                  >
+                    {showcaseExpression ? `${showcaseExpression}!` : 'Animate'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)}
+                    onClick={() => startLevel(showcaseGuardian.levelId)}
+                    className="rounded-lg bg-violet-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition-colors hover:bg-violet-300 disabled:cursor-not-allowed disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    {save.campaign.unlockedLevels.includes(showcaseGuardian.levelId)
+                      ? `Challenge Level ${showcaseGuardian.levelId}`
+                      : `Unlock at Level ${showcaseGuardian.levelId}`}
+                  </button>
+                </div>
               </div>
             )}
           </div>
@@ -716,18 +877,20 @@ export default function App() {
 
       {/* ======================== 3. WORLD SELECTION ======================== */}
       {screen === 'worlds' && (
-        <div className="fixed inset-0 z-20 flex flex-col justify-center bg-[#050b19]/82 p-6 sm:p-10">
-          <div className="mx-auto w-full max-w-5xl">
+        <div className="fixed inset-0 z-20 flex flex-col overflow-y-auto bg-[#050b19]/82 p-4 sm:p-8">
+          <div className="sticky top-0 z-10 mb-4 flex items-center justify-start pr-28 sm:pr-44">
+            <button
+              type="button"
+              onClick={() => setScreen('menu')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/25 bg-[#091226]/95 px-3.5 py-2 text-xs font-medium text-slate-100 shadow-sm transition-colors hover:border-cyan-300/50 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <ChevronLeft className="h-4 w-4" />
+              <span>Back to Menu</span>
+            </button>
+          </div>
+          <div className="mx-auto my-auto w-full max-w-5xl pb-6">
             <div className="mb-6 flex items-center justify-between">
               <div>
-                <button
-                  type="button"
-                  onClick={() => setScreen('menu')}
-                  className="mb-2 inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                  <span>Menu</span>
-                </button>
                 <h2 className="font-display text-3xl font-medium text-white">Choose a World</h2>
                 <p className="mt-1 text-xs text-slate-300/80 tabular-nums">
                   Campaign Progress: {save.campaign.completedLevels.length} / 20 ({campaignPct}%) · {crystalsRestored} / 4 Winter Crystals restored
@@ -792,16 +955,25 @@ export default function App() {
 
       {/* ======================== 4. LEVEL SELECTION ======================== */}
       {screen === 'levels' && (
-        <div className="fixed inset-0 z-20 flex flex-col justify-center bg-[#050b19]/84 p-6 sm:p-10">
-          <div className="mx-auto w-full max-w-5xl">
+        <div className="fixed inset-0 z-20 flex flex-col overflow-y-auto bg-[#050b19]/84 p-4 sm:p-8">
+          <div className="sticky top-0 z-10 mb-4 flex items-center gap-2 pr-28 sm:pr-44">
             <button
               type="button"
               onClick={() => setScreen('worlds')}
-              className="mb-2 inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/25 bg-[#091226]/95 px-3.5 py-2 text-xs font-medium text-slate-100 shadow-sm transition-colors hover:border-cyan-300/50 hover:text-white whitespace-nowrap shrink-0"
             >
               <ChevronLeft className="h-4 w-4" />
               <span>All 4 Worlds</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setScreen('menu')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/15 bg-[#091226]/85 px-3 py-2 text-xs font-medium text-slate-300 transition-colors hover:border-cyan-300/40 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <span>Menu</span>
+            </button>
+          </div>
+          <div className="mx-auto my-auto w-full max-w-5xl pb-6">
             <h2 className="font-display text-3xl font-medium text-white">
               World {selectedWorld.id}: {selectedWorld.name}
             </h2>
@@ -855,7 +1027,26 @@ export default function App() {
                           Locked
                         </span>
                       ) : completed ? (
-                        <span className="text-cyan-300">Completed · Replay</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="flex items-center gap-0.5">
+                            {[1, 2, 3].map((n) => {
+                              const earned = (save.levelStats?.[String(lvl.id)]?.bestStars ?? 1) >= n;
+                              return (
+                                <Star
+                                  key={n}
+                                  className={`h-3 w-3 ${
+                                    earned ? 'fill-amber-300 text-amber-300' : 'text-slate-600'
+                                  }`}
+                                />
+                              );
+                            })}
+                          </span>
+                          <span className="tabular-nums text-cyan-300">
+                            {save.levelStats?.[String(lvl.id)]
+                              ? formatRunTime(save.levelStats[String(lvl.id)].bestTimeMs)
+                              : 'Replay'}
+                          </span>
+                        </div>
                       ) : isFinal ? (
                         <span className="text-violet-300">Final Guardian</span>
                       ) : (
@@ -929,6 +1120,16 @@ export default function App() {
                     <Snowflake className="h-3 w-3" />
                     {hud.snowflakesCollected}
                   </span>
+                  <span className="inline-flex items-center gap-1 text-slate-200">
+                    <Timer className="h-3 w-3 text-cyan-300" />
+                    {formatRunTime(hud.elapsedSec * 1000)}
+                  </span>
+                  {hud.deaths > 0 && (
+                    <span className="inline-flex items-center gap-1 text-rose-300">
+                      <Skull className="h-3 w-3" />
+                      {hud.deaths}
+                    </span>
+                  )}
                   {hud.exitUnlocked && hud.doorOpen && (
                     <span className="font-medium text-cyan-300">Exit Open</span>
                   )}
@@ -998,6 +1199,14 @@ export default function App() {
                   </button>
                 </>
               )}
+              <button
+                type="button"
+                onClick={() => setSettingsOpen(true)}
+                aria-label="Settings"
+                className="rounded-lg border border-slate-400/20 bg-[#091226]/90 p-2 text-slate-200 hover:text-white"
+              >
+                <Settings className="h-4 w-4" />
+              </button>
               <button
                 type="button"
                 onClick={toggleSound}
@@ -1134,8 +1343,34 @@ export default function App() {
                 {hud.promptText}
               </div>
             )}
+            {hud?.ability && !hud?.deathState && (
+              <button
+                type="button"
+                onClick={() => bridgeRef.current?.triggerVirtualAction('ability')}
+                disabled={!hud.ability.ready}
+                className={`pointer-events-auto relative inline-flex items-center gap-2 overflow-hidden rounded-xl border px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  hud.ability.ready
+                    ? 'border-amber-300/70 bg-[#1a1509]/92 text-amber-200 hover:bg-amber-400/20'
+                    : 'border-slate-500/35 bg-[#091226]/90 text-slate-400'
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>
+                  {hud.ability.name}{' '}
+                  {hud.ability.ready ? '(Q)' : `· ${Math.ceil(hud.ability.cooldown)}s`}
+                </span>
+                {!hud.ability.ready && (
+                  <span
+                    className="absolute bottom-0 left-0 h-0.5 bg-amber-300/70 transition-all duration-150"
+                    style={{
+                      width: `${Math.max(0, 100 - (hud.ability.cooldown / hud.ability.maxCooldown) * 100)}%`,
+                    }}
+                  />
+                )}
+              </button>
+            )}
             <div className="hidden rounded-lg bg-[#050b18]/85 px-3.5 py-1 text-xs text-slate-300/90 whitespace-nowrap lg:block">
-              WASD/Arrows Move · Shift Run · Space Jump · Click or F Shoot · E Interact
+              WASD/Arrows Move · Shift Run · Space Jump · Q Ability · Click or F Shoot · E Interact
             </div>
           </div>
 
@@ -1179,6 +1414,13 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => setSettingsOpen(true)}
+                    className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
+                  >
+                    Audio & Graphics Settings
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setPaused(false);
                       setScreen('levels');
@@ -1215,6 +1457,37 @@ export default function App() {
             <p className="mt-2 text-xs text-slate-300 tabular-nums">
               Campaign Progress: {save.campaign.completedLevels.length} / 20 ({campaignPct}%)
             </p>
+            {lastRunStats && (
+              <div className="mt-4 rounded-xl border border-cyan-400/20 bg-[#060d1e] px-4 py-3">
+                <div className="flex items-center justify-center gap-1.5">
+                  {[1, 2, 3].map((n) => (
+                    <Star
+                      key={n}
+                      className={`h-6 w-6 ${
+                        lastRunStats.stars >= n
+                          ? 'fill-amber-300 text-amber-300'
+                          : 'text-slate-600'
+                      }`}
+                    />
+                  ))}
+                </div>
+                <div className="mt-2 flex items-center justify-center gap-3 text-xs tabular-nums text-slate-200">
+                  <span className="inline-flex items-center gap-1">
+                    <Timer className="h-3.5 w-3.5 text-cyan-300" />
+                    {formatRunTime(lastRunStats.elapsedMs)}
+                    {lastRunStats.isNewBestTime && (
+                      <span className="ml-1 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        Best!
+                      </span>
+                    )}
+                  </span>
+                  <span aria-hidden="true" className="text-slate-600">·</span>
+                  <span className={lastRunStats.deaths === 0 ? 'text-emerald-300' : 'text-rose-300'}>
+                    {lastRunStats.deaths === 0 ? 'No Deaths' : `${lastRunStats.deaths} Death${lastRunStats.deaths === 1 ? '' : 's'}`}
+                  </span>
+                </div>
+              </div>
+            )}
             <div className="mt-6 flex flex-col gap-2.5">
               {activeLevel.id < 20 && (
                 <button
@@ -1309,7 +1582,11 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setScreen('characters')}
+                onClick={() => {
+                  setShowcaseView('3d');
+                  setShowcase({ kind: 'hero', id: save.player.selectedHero, anim: 'idle' });
+                  setScreen('characters');
+                }}
                 className="rounded-xl border border-violet-300/40 px-5 py-2.5 text-sm text-violet-100 hover:bg-violet-500/20"
               >
                 View Characters & Guardians
@@ -1334,21 +1611,25 @@ export default function App() {
         connectionStatus={mpStatus}
         room={room}
         selfId={selfId}
-        playerName={playerName}
-        onPlayerNameChange={setPlayerName}
+        playerName={playerName || 'Explorer'}
         selectedHero={save.player.selectedHero}
         onHeroChange={handleHeroChange}
         defaultLevelId={activeLevelId}
         error={roomError}
+        passwordChallenge={passwordChallenge}
+        onClearPasswordChallenge={() => setPasswordChallenge(null)}
         pendingAction={roomPending}
         onCreateRoom={(params) => {
           setRoomError(null);
+          setPasswordChallenge(null);
           mpRef.current?.createRoom(params);
         }}
-        onJoinRoom={(code) => {
+        onJoinRoom={(params) => {
           setRoomError(null);
           mpRef.current?.joinRoom({
-            roomCode: code,
+            roomName: params.roomName,
+            roomCode: params.roomCode,
+            password: params.password,
             name: playerName.trim() || 'Explorer',
             heroId: save.player.selectedHero,
           });
@@ -1369,7 +1650,54 @@ export default function App() {
         onToggleMic={() => mpRef.current?.enableMic()}
         onDisableMic={() => mpRef.current?.disableMic()}
         onRetryConnection={() => mpRef.current?.retryNow()}
+        initialJoinCode={inviteJoinCode}
       />
+
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        soundEnabled={soundEnabled}
+        onToggleSound={toggleSound}
+        musicVolume={save.player.musicVolume ?? 0.7}
+        onMusicVolumeChange={(v) => {
+          audioRef.current?.setMusicVolume(v);
+          updateSave((prev) => ({
+            ...prev,
+            player: { ...prev.player, musicVolume: v },
+          }));
+        }}
+        sfxVolume={save.player.sfxVolume ?? 0.9}
+        onSfxVolumeChange={(v) => {
+          audioRef.current?.setSfxVolume(v);
+          updateSave((prev) => ({
+            ...prev,
+            player: { ...prev.player, sfxVolume: v },
+          }));
+        }}
+        graphicsQuality={(save.player.graphicsQuality ?? 'high') as GraphicsQuality}
+        onGraphicsQualityChange={(q) => {
+          updateSave((prev) => ({
+            ...prev,
+            player: { ...prev.player, graphicsQuality: q },
+          }));
+        }}
+      />
+
+      {!save.player.playerName && (
+        <PlayerNameGate
+          deviceId={deviceId}
+          onClaimed={(lockedName) => {
+            updateSave((prev) => ({
+              ...prev,
+              player: {
+                ...prev.player,
+                playerName: lockedName,
+                deviceId,
+              },
+            }));
+          }}
+        />
+      )}
     </main>
   );
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Crosshair, Hand, RotateCw, ArrowUp, Zap } from 'lucide-react';
+import { Crosshair, Hand, RotateCw, ArrowUp, Zap, Sparkles } from 'lucide-react';
 import type { EngineExternalBridge } from './GameCanvas';
 
 interface TouchControlsProps {
@@ -154,6 +154,17 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
       >
         <div className="flex flex-col items-end gap-2">
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onPointerDown={(e) => {
+                e.preventDefault();
+                bridgeRef.current?.triggerVirtualAction('ability');
+              }}
+              className="flex h-11 w-11 items-center justify-center rounded-full border-2 border-amber-300/65 bg-amber-500/25 text-amber-100 shadow-lg active:scale-95 active:bg-amber-400/55"
+              aria-label="Use Hero Ability"
+            >
+              <Sparkles className="h-4 w-4" />
+            </button>
             <button
               type="button"
               onPointerDown={(e) => {

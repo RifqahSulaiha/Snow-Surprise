@@ -10,6 +10,13 @@ export interface WorldProgressState {
   crystalCollected: boolean;
 }
 
+export type GraphicsQuality = 'high' | 'medium' | 'low';
+
+export interface LevelBestStats {
+  bestTimeMs: number;
+  bestStars: 1 | 2 | 3;
+}
+
 export interface CampaignSaveData {
   campaign: {
     campaignId: 'snow-surprise';
@@ -29,11 +36,17 @@ export interface CampaignSaveData {
     stars: string[];
     surprises: string[];
   };
+  levelStats?: Record<string, LevelBestStats>;
   player: {
     selectedHero: HeroId;
     coopHero: HeroId;
     coopEnabled: boolean;
     soundEnabled: boolean;
+    musicVolume?: number;
+    sfxVolume?: number;
+    graphicsQuality?: GraphicsQuality;
+    playerName?: string;
+    deviceId?: string;
   };
 }
 
@@ -77,11 +90,15 @@ export function createFreshSave(): CampaignSaveData {
       stars: [],
       surprises: [],
     },
+    levelStats: {},
     player: {
       selectedHero: 'lyra',
       coopHero: 'kael',
       coopEnabled: false,
       soundEnabled: true,
+      musicVolume: 0.7,
+      sfxVolume: 0.9,
+      graphicsQuality: 'high',
     },
   };
 }
@@ -160,6 +177,31 @@ function normalizeAndMigrateSave(raw: unknown): CampaignSaveData {
       ? rawCurr
       : Math.max(...Array.from(unlockedSet));
 
+  const rawStats = (obj.levelStats ?? {}) as Record<string, unknown>;
+  const levelStats: Record<string, LevelBestStats> = {};
+  for (const [key, val] of Object.entries(rawStats)) {
+    const numId = Number(key);
+    if (!Number.isInteger(numId) || numId < 1 || numId > CAMPAIGN_CONFIG.totalLevels) continue;
+    if (!val || typeof val !== 'object') continue;
+    const rec = val as Record<string, unknown>;
+    const ms = Number(rec.bestTimeMs);
+    const st = Number(rec.bestStars);
+    if (Number.isFinite(ms) && ms > 0) {
+      levelStats[String(numId)] = {
+        bestTimeMs: Math.round(ms),
+        bestStars: st >= 3 ? 3 : st >= 2 ? 2 : 1,
+      };
+    }
+  }
+
+  const rawMusic = Number(rawPlayer.musicVolume);
+  const rawSfx = Number(rawPlayer.sfxVolume);
+  const rawQuality = rawPlayer.graphicsQuality;
+  const graphicsQuality: GraphicsQuality =
+    rawQuality === 'low' || rawQuality === 'medium' || rawQuality === 'high'
+      ? rawQuality
+      : 'high';
+
   return {
     campaign: {
       campaignId: 'snow-surprise',
@@ -182,6 +224,7 @@ function normalizeAndMigrateSave(raw: unknown): CampaignSaveData {
       stars: toStrArray(rawCol.stars),
       surprises: toStrArray(rawCol.surprises),
     },
+    levelStats,
     player: {
       selectedHero,
       coopHero,
@@ -190,6 +233,22 @@ function normalizeAndMigrateSave(raw: unknown): CampaignSaveData {
         typeof rawPlayer.soundEnabled === 'boolean'
           ? rawPlayer.soundEnabled
           : true,
+      musicVolume: Number.isFinite(rawMusic) ? Math.max(0, Math.min(1, rawMusic)) : 0.7,
+      sfxVolume: Number.isFinite(rawSfx) ? Math.max(0, Math.min(1, rawSfx)) : 0.9,
+      graphicsQuality,
+      playerName:
+        typeof rawPlayer.playerName === 'string' && rawPlayer.playerName.trim().length >= 2
+          ? rawPlayer.playerName
+              .replace(/[\u0000-\u001F\u007F<>]/g, '')
+              .replace(/[^a-zA-Z0-9 _'-]/g, '')
+              .replace(/\s+/g, ' ')
+              .trim()
+              .slice(0, 20)
+          : undefined,
+      deviceId:
+        typeof rawPlayer.deviceId === 'string' && rawPlayer.deviceId.trim().length >= 8
+          ? rawPlayer.deviceId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64)
+          : undefined,
     },
   };
 }
@@ -291,3 +350,64 @@ export function getWorldProgressPercent(
       100
   );
 }
+
+export function computeLevelStars(
+  elapsedSec: number,
+  isBossLevel: boolean,
+  deaths: number,
+  collectiblesCount: number
+): 1 | 2 | 3 {
+  const parSec = isBossLevel ? 180 : 120;
+  const underPar = elapsedSec <= parSec;
+  const zeroDeaths = deaths === 0;
+  if (zeroDeaths && (underPar || collectiblesCount >= 3)) return 3;
+  if (zeroDeaths || underPar) return 2;
+  return 1;
+}
+
+export function recordLevelStats(
+  current: CampaignSaveData,
+  levelId: number,
+  elapsedMs: number,
+  stars: 1 | 2 | 3
+): { next: CampaignSaveData; isNewBestTime: boolean } {
+  const safeMs = Math.max(1000, Math.round(elapsedMs));
+  const key = String(levelId);
+  const existing = current.levelStats?.[key];
+  const isNewBestTime = !existing || safeMs < existing.bestTimeMs;
+  const nextStats: Record<string, LevelBestStats> = {
+    ...(current.levelStats ?? {}),
+    [key]: {
+      bestTimeMs: existing ? Math.min(existing.bestTimeMs, safeMs) : safeMs,
+      bestStars: existing ? (Math.max(existing.bestStars, stars) as 1 | 2 | 3) : stars,
+    },
+  };
+  return {
+    next: {
+      ...current,
+      levelStats: nextStats,
+    },
+    isNewBestTime,
+  };
+}
+
+export function formatRunTime(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function generateDeviceId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `dev-${crypto.randomUUID()}`;
+  }
+  const bytes = new Uint8Array(12);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return `dev-${Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+

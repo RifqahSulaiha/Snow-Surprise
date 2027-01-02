@@ -71,6 +71,14 @@ export interface GameplayHudSnapshot {
   promptText: string | null;
   bannerText: string | null;
   deathState: DeathBannerState | null;
+  elapsedSec: number;
+  deaths: number;
+  ability?: {
+    name: string;
+    cooldown: number;
+    maxCooldown: number;
+    ready: boolean;
+  };
   boss?: {
     name: string;
     hp: number;
@@ -96,7 +104,8 @@ export interface EngineExternalBridge {
   removeRemotePlayer: (id: string) => void;
   clearRemotePlayers: () => void;
   setVirtualInput: (x: number, y: number, sprint?: boolean) => void;
-  triggerVirtualAction: (action: 'jump' | 'shoot' | 'interact') => void;
+  triggerVirtualAction: (action: 'jump' | 'shoot' | 'interact' | 'ability') => void;
+  triggerShowcaseReaction: () => string | null;
 }
 
 interface GameCanvasProps {
@@ -111,15 +120,20 @@ interface GameCanvasProps {
   activeLevel: LevelConfig | null;
   paused: boolean;
   renderPaused?: boolean;
+  graphicsQuality?: 'high' | 'medium' | 'low';
   levelRunId: number;
   bridgeRef: React.MutableRefObject<EngineExternalBridge | null>;
   onHudUpdate: (snapshot: GameplayHudSnapshot) => void;
-  onLevelComplete: (collected: GameplayHudSnapshot['collectedIds']) => void;
+  onLevelComplete: (
+    collected: GameplayHudSnapshot['collectedIds'],
+    runStats: { elapsedMs: number; deaths: number }
+  ) => void;
   onPlayerDied: (cause: string, deathKind: 'death-crush' | 'death-blast' | 'death-fall') => void;
   onLocalState: (state: NonNullable<RemotePlayerSnapshot['state']>) => void;
   onLocalShoot: (shot: Omit<RemoteShotEvent, 'playerId'>) => void;
   onLocalWorldEvent: (kind: WorldEventMessage['kind'], id: string, value?: number) => void;
   onSfx: (kind: GameSfx) => void;
+  onShowcaseReaction?: (expression: string) => void;
 }
 
 interface RuntimePlatform {
@@ -232,6 +246,36 @@ interface RuntimeTeamPlate {
   held: boolean;
 }
 
+interface RuntimeCoopPad {
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  idleHex: string;
+  group: THREE.Group;
+  pad: THREE.Mesh;
+  padMat: THREE.MeshStandardMaterial;
+  ring: THREE.Mesh;
+  ringMat: THREE.MeshBasicMaterial;
+  cableMat: THREE.MeshStandardMaterial;
+  pillar: THREE.Mesh;
+  pillarMat: THREE.MeshBasicMaterial;
+  ghost: THREE.Group;
+  ghostMat: THREE.MeshBasicMaterial;
+  lockRing: THREE.Mesh;
+  lockMat: THREE.MeshStandardMaterial;
+  held: boolean;
+}
+
+interface RuntimeCoopSeal {
+  pads: [RuntimeCoopPad, RuntimeCoopPad];
+  barrier: THREE.Mesh;
+  barrierMat: THREE.MeshStandardMaterial;
+  unlocked: boolean;
+  charge: number;
+  flashTimer: number;
+}
+
 interface RuntimeElevator {
   def: NonNullable<LevelConfig['elevators']>[number];
   cab: THREE.Group;
@@ -282,6 +326,8 @@ interface PlayerState {
   actionTimer: number;
   shootTimer: number;
   shootCooldown: number;
+  abilityCooldown: number;
+  abilityMaxCooldown: number;
   invulnTimer: number;
   dead: boolean;
   deathAnim: 'death-crush' | 'death-blast' | 'death-fall';
@@ -315,6 +361,7 @@ export function GameCanvas({
   activeLevel,
   paused,
   renderPaused = false,
+  graphicsQuality = 'high',
   levelRunId,
   bridgeRef,
   onHudUpdate,
@@ -324,6 +371,7 @@ export function GameCanvas({
   onLocalShoot,
   onLocalWorldEvent,
   onSfx,
+  onShowcaseReaction,
 }: GameCanvasProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
@@ -340,6 +388,7 @@ export function GameCanvas({
     activeLevel,
     paused,
     renderPaused,
+    graphicsQuality,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -348,6 +397,7 @@ export function GameCanvas({
     onLocalShoot,
     onLocalWorldEvent,
     onSfx,
+    onShowcaseReaction,
   });
   propsRef.current = {
     mode,
@@ -361,6 +411,7 @@ export function GameCanvas({
     activeLevel,
     paused,
     renderPaused,
+    graphicsQuality,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -369,9 +420,15 @@ export function GameCanvas({
     onLocalShoot,
     onLocalWorldEvent,
     onSfx,
+    onShowcaseReaction,
   };
 
   const rebuildSignalRef = useRef<(() => void) | null>(null);
+  const qualitySignalRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    qualitySignalRef.current?.();
+  }, [graphicsQuality]);
 
   useEffect(() => {
     rebuildSignalRef.current?.();
@@ -513,6 +570,32 @@ export function GameCanvas({
     const particles = createParticleRig(textures, { compact: isMobilePerf || isSoftwareGl });
     scene.add(particles.group);
 
+    const applyGraphicsQuality = () => {
+      const q = propsRef.current.graphicsQuality;
+      if (q === 'low') {
+        renderer.setPixelRatio(1);
+        renderer.shadowMap.enabled = false;
+        keyLight.castShadow = false;
+        aurora.group.visible = false;
+        particles.group.visible = false;
+      } else if (q === 'medium') {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1 : 1.35));
+        renderer.shadowMap.enabled = !isSoftwareGl;
+        keyLight.castShadow = !isSoftwareGl;
+        aurora.group.visible = true;
+        particles.group.visible = true;
+      } else {
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1 : isMobilePerf ? 1.5 : 2.0));
+        renderer.shadowMap.enabled = !isSoftwareGl;
+        keyLight.castShadow = !isSoftwareGl;
+        aurora.group.visible = true;
+        particles.group.visible = true;
+      }
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    };
+    qualitySignalRef.current = applyGraphicsQuality;
+    applyGraphicsQuality();
+
     // Active mode container groups
     const menuGroup = new THREE.Group();
     const menuTerrain = createIslandTerrain(textures);
@@ -547,7 +630,39 @@ export function GameCanvas({
     );
     pedRing.position.y = 0.12;
     showcaseGroup.add(pedRing);
+    // Dedicated soft studio lighting so hero faces & guardian details read clearly against the aurora sky
+    const showcaseKeyLight = new THREE.PointLight('#fff6eb', 2.4, 14, 1.1);
+    showcaseKeyLight.position.set(1.6, 3.2, 4.2);
+    showcaseGroup.add(showcaseKeyLight);
+    const showcaseFillLight = new THREE.PointLight('#7dd3fc', 1.4, 12, 1.2);
+    showcaseFillLight.position.set(-2.2, 2.4, 2.6);
+    showcaseGroup.add(showcaseFillLight);
     scene.add(showcaseGroup);
+
+    const frameShowcaseCamera = (isGuardian: boolean) => {
+      const aspect = Math.max(0.35, camera.aspect || 1);
+      const tanHalfV = Math.tan(THREE.MathUtils.degToRad(camera.fov * 0.5));
+      const centerY = isGuardian ? 1.92 : 1.35;
+      const heightNeeded = isGuardian ? 4.3 : 2.65;
+      const widthNeeded = isGuardian ? 4.5 : 2.65;
+      const verticalDist = heightNeeded / 0.52 / 2 / tanHalfV;
+      const horizontalDist = widthNeeded / 2 / (tanHalfV * aspect);
+      const dist = Math.max(isGuardian ? 7.8 : 5.4, verticalDist, horizontalDist);
+      const visibleHeight = 2 * dist * tanHalfV;
+      // Lower target slightly so the entire character & pedestal sit cleanly above the bottom panel
+      const targetY = centerY - visibleHeight * 0.135;
+      const yaw = 0.22;
+      controls.target.set(0, targetY, 0);
+      camera.position.set(
+        Math.sin(yaw) * dist,
+        targetY + dist * 0.18,
+        Math.cos(yaw) * dist
+      );
+      const prevDamp = controls.enableDamping;
+      controls.enableDamping = false;
+      controls.update();
+      controls.enableDamping = prevDamp;
+    };
 
     const playGroup = new THREE.Group();
     scene.add(playGroup);
@@ -588,6 +703,7 @@ export function GameCanvas({
     let exitUnlocked = false;
     let teamBridgeOpen = false;
     let exitDoorOpen = false;
+    let coopSeal: RuntimeCoopSeal | null = null;
     const prevCamTarget = new THREE.Vector3();
     const tmpCamOff = new THREE.Vector3();
     let levelFinished = false;
@@ -599,12 +715,15 @@ export function GameCanvas({
     let bannerTimer = 0;
     let lastHudEmit = 0;
     let lastNetEmit = 0;
+    let levelElapsedSec = 0;
+    let levelDeaths = 0;
     let virtualMoveX = 0;
     let virtualMoveY = 0;
     let virtualSprint = false;
     let virtualJumpQueued = false;
     let virtualInteractQueued = false;
     let virtualShootQueued = false;
+    let virtualAbilityQueued = false;
     let collectedIds: GameplayHudSnapshot['collectedIds'] = {
       snowflakes: [],
       gems: [],
@@ -782,6 +901,7 @@ export function GameCanvas({
       safeZoneRing = null;
       exitVortex = null;
       exitDoorBarrier = null;
+      coopSeal = null;
       checkpointLanternMat = null;
       teamBridgeOpen = false;
       exitDoorOpen = false;
@@ -832,6 +952,23 @@ export function GameCanvas({
         promptText,
         bannerText,
         deathState,
+        elapsedSec: levelElapsedSec,
+        deaths: levelDeaths,
+        ability: p0
+          ? {
+              name:
+                p0.heroId === 'lyra'
+                  ? 'Lantern Pulse'
+                  : p0.heroId === 'kael'
+                    ? 'Frost Dash'
+                    : p0.heroId === 'vex'
+                      ? 'Rune Volley'
+                      : 'Seismic Slam',
+              cooldown: Math.max(0, p0.abilityCooldown),
+              maxCooldown: p0.abilityMaxCooldown,
+              ready: p0.abilityCooldown <= 0.01,
+            }
+          : undefined,
         boss: bossDef
           ? {
               name: bossDef.name,
@@ -922,6 +1059,23 @@ export function GameCanvas({
           bossShieldUp = false;
           propsRef.current.onSfx('guardianDefeat');
         }
+      } else if (evt.kind === 'coopUnlock' && coopSeal && !coopSeal.unlocked) {
+        coopSeal.unlocked = true;
+        coopSeal.charge = 1;
+        coopSeal.barrier.visible = false;
+        for (const pad of coopSeal.pads) {
+          pad.ghost.visible = false;
+          pad.lockRing.visible = false;
+          pad.padMat.color.set('#34d399');
+          pad.padMat.emissive.set('#10b981');
+          pad.ringMat.color.set('#34d399');
+          pad.cableMat.color.set('#34d399');
+          pad.cableMat.emissive.set('#10b981');
+          pad.cableMat.emissiveIntensity = 1.65;
+          spawnBurst(pad.x, pad.y + 0.5, pad.z, '#34d399', 16, 4.6);
+        }
+        spawnBurst(exitPortalPos[0], exitPortalPos[1] + 0.65, exitPortalPos[2], '#fde047', 26, 6.0);
+        propsRef.current.onSfx('worldUnlock');
       }
     };
 
@@ -963,6 +1117,7 @@ export function GameCanvas({
       fromNetwork = false
     ) => {
       if (wipeActive || levelFinished) return;
+      levelDeaths += 1;
       const activeLvl = propsRef.current.activeLevel;
       if (activeLvl) {
         snapshotLevelProgress(activeLvl.id);
@@ -1007,6 +1162,8 @@ export function GameCanvas({
           : null;
       if (!restore) {
         savedProgress = null;
+        levelElapsedSec = 0;
+        levelDeaths = 0;
       }
       clearPlayScene();
       const world = getWorldById(lvl.worldId);
@@ -1867,6 +2024,253 @@ export function GameCanvas({
         exitDoorBarrier.userData.ownsMat = doorMat;
         exitGroup.add(exitDoorBarrier);
       }
+
+      // Multiplayer-only diegetic Twin Co-op Exit Seal (zero text instructions; 1P Solo stays untouched)
+      if (propsRef.current.inRoom) {
+        const ex = lvl.exit[0];
+        const ey = lvl.exit[1] - 0.15;
+        const ez = lvl.exit[2];
+
+        const makeGhostSilhouette = (mat: THREE.MeshBasicMaterial) => {
+          const g = new THREE.Group();
+          const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.16, 0.34, 4, 8), mat);
+          body.position.y = 0.56;
+          body.userData.ownsMat = mat;
+          g.add(body);
+          const head = new THREE.Mesh(new THREE.SphereGeometry(0.145, 10, 8), mat);
+          head.position.y = 0.98;
+          head.userData.ownsMat = mat;
+          g.add(head);
+          const halo = new THREE.Mesh(
+            new THREE.RingGeometry(0.24, 0.32, 18).rotateX(-Math.PI / 2),
+            mat
+          );
+          halo.position.y = 0.08;
+          halo.userData.ownsMat = mat;
+          g.add(halo);
+          return g;
+        };
+
+        // Compute 2 spacious, well-separated pad positions on the exit platform
+        const sortedPlats = [...lvl.platforms].sort((a, b) => {
+          const da = Math.hypot(a.x - ex, a.z - ez) + Math.abs(a.y + a.h * 0.5 - ey) * 1.6;
+          const db = Math.hypot(b.x - ex, b.z - ez) + Math.abs(b.y + b.h * 0.5 - ey) * 1.6;
+          return da - db;
+        });
+        const ep = sortedPlats[0];
+        const computePads = (): Array<[number, number, number]> => {
+          if (!ep) {
+            return [
+              [ex - 1.25, ey, ez + 1.1],
+              [ex + 1.25, ey, ez + 1.1],
+            ];
+          }
+          const topY = ep.y + ep.h * 0.5;
+          const margin = 0.5;
+          const xMin = ep.x - ep.w * 0.5 + margin;
+          const xMax = ep.x + ep.w * 0.5 - margin;
+          const zMin = ep.z - ep.d * 0.5 + margin;
+          const zMax = ep.z + ep.d * 0.5 - margin;
+          const clampX = (v: number) => Math.max(xMin, Math.min(xMax, v));
+          const clampZ = (v: number) => Math.max(zMin, Math.min(zMax, v));
+
+          let inX = lvl.spawn[0] - ex;
+          let inZ = lvl.spawn[2] - ez;
+          const inLen = Math.hypot(inX, inZ) || 1;
+          inX /= inLen;
+          inZ /= inLen;
+          const perpX = -inZ;
+          const perpZ = inX;
+
+          const fwd = Math.min(1.25, Math.max(0.75, Math.min(ep.w, ep.d) * 0.3));
+          const spread = Math.min(1.38, Math.max(0.95, Math.min(ep.w, ep.d) * 0.38));
+
+          let ax = clampX(ex + inX * fwd + perpX * spread);
+          let az = clampZ(ez + inZ * fwd + perpZ * spread);
+          let bx = clampX(ex + inX * fwd - perpX * spread);
+          let bz = clampZ(ez + inZ * fwd - perpZ * spread);
+
+          if (Math.hypot(ax - bx, az - bz) < 1.35) {
+            if (ep.w >= ep.d) {
+              ax = xMin;
+              bx = xMax;
+              az = clampZ(ez + inZ * 0.65);
+              bz = az;
+            } else {
+              ax = clampX(ex + inX * 0.65);
+              bx = ax;
+              az = zMin;
+              bz = zMax;
+            }
+          }
+
+          if (Math.hypot(ax - bx, az - bz) < 1.25 && sortedPlats[1]) {
+            const ep2 = sortedPlats[1];
+            return [
+              [clampX(ex), topY, clampZ(ez + 0.5)],
+              [ep2.x, ep2.y + ep2.h * 0.5, ep2.z],
+            ];
+          }
+          return [
+            [ax, topY, az],
+            [bx, topY, bz],
+          ];
+        };
+
+        const padPositions = computePads();
+        const padDefs: Array<{ pos: [number, number, number]; hex: string; lockOffsetX: number }> = [
+          { pos: padPositions[0], hex: '#f59e0b', lockOffsetX: -0.36 },
+          { pos: padPositions[1], hex: '#38bdf8', lockOffsetX: 0.36 },
+        ];
+
+        const builtPads: RuntimeCoopPad[] = [];
+        for (const pd of padDefs) {
+          const [px, py, pz] = pd.pos;
+          const pGroup = new THREE.Group();
+          pGroup.position.set(px, py, pz);
+
+          const base = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.68, 0.78, 0.14, 20),
+            matBank.stone
+          );
+          base.position.y = 0.04;
+          base.receiveShadow = true;
+          pGroup.add(base);
+
+          const padMat = new THREE.MeshStandardMaterial({
+            color: pd.hex,
+            emissive: pd.hex,
+            emissiveIntensity: 0.9,
+            roughness: 0.32,
+          });
+          const pad = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.56, 0.6, 0.14, 20),
+            padMat
+          );
+          pad.position.y = 0.1;
+          pad.userData.ownsMat = padMat;
+          pGroup.add(pad);
+
+          const ringMat = new THREE.MeshBasicMaterial({
+            color: pd.hex,
+            transparent: true,
+            opacity: 0.72,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.68, 0.86, 28).rotateX(-Math.PI / 2),
+            ringMat
+          );
+          ring.position.y = 0.06;
+          ring.userData.ownsMat = ringMat;
+          pGroup.add(ring);
+
+          const pillarMat = new THREE.MeshBasicMaterial({
+            color: pd.hex,
+            transparent: true,
+            opacity: 0.08,
+            side: THREE.DoubleSide,
+            depthWrite: false,
+          });
+          const pillar = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.52, 0.62, 2.2, 16, 1, true),
+            pillarMat
+          );
+          pillar.position.y = 1.16;
+          pillar.userData.ownsMat = pillarMat;
+          pGroup.add(pillar);
+
+          const ghostMat = new THREE.MeshBasicMaterial({
+            color: pd.hex,
+            transparent: true,
+            opacity: 0.42,
+            depthWrite: false,
+          });
+          const ghost = makeGhostSilhouette(ghostMat);
+          ghost.position.y = 0.12;
+          pGroup.add(ghost);
+
+          playGroup.add(pGroup);
+
+          // Glowing 3D conduit cable linking this pad directly to its matching Lock Ring on the Exit Gate
+          const startV = new THREE.Vector3(px, py + 0.12, pz);
+          const endV = new THREE.Vector3(ex + pd.lockOffsetX, ey + 0.72, ez);
+          const midV = startV.clone().lerp(endV, 0.5);
+          midV.y = Math.max(py, ey) + 0.18;
+          const curve = new THREE.QuadraticBezierCurve3(startV, midV, endV);
+          const cableGeo = new THREE.TubeGeometry(curve, 18, 0.055, 6, false);
+          const cableMat = new THREE.MeshStandardMaterial({
+            color: pd.hex,
+            emissive: pd.hex,
+            emissiveIntensity: 0.65,
+            transparent: true,
+            opacity: 0.78,
+          });
+          const cable = new THREE.Mesh(cableGeo, cableMat);
+          cable.userData.ownsMat = cableMat;
+          playGroup.add(cable);
+
+          // Interlocking glowing Lock Ring hovering directly across the Exit Gate archway
+          const lockMat = new THREE.MeshStandardMaterial({
+            color: pd.hex,
+            emissive: pd.hex,
+            emissiveIntensity: 1.15,
+            roughness: 0.25,
+            metalness: 0.35,
+          });
+          const lockRing = new THREE.Mesh(
+            new THREE.TorusGeometry(0.28, 0.075, 10, 22),
+            lockMat
+          );
+          lockRing.position.set(pd.lockOffsetX, 0.72, 0.16);
+          lockRing.userData.ownsMat = lockMat;
+          exitGroup.add(lockRing);
+
+          builtPads.push({
+            x: px,
+            y: py,
+            z: pz,
+            radius: 0.64,
+            idleHex: pd.hex,
+            group: pGroup,
+            pad,
+            padMat,
+            ring,
+            ringMat,
+            cableMat,
+            pillar,
+            pillarMat,
+            ghost,
+            ghostMat,
+            lockRing,
+            lockMat,
+            held: false,
+          });
+        }
+
+        const barrierMat = new THREE.MeshStandardMaterial({
+          color: '#38bdf8',
+          emissive: '#f59e0b',
+          emissiveIntensity: 0.55,
+          transparent: true,
+          opacity: 0.42,
+          side: THREE.DoubleSide,
+        });
+        const barrier = new THREE.Mesh(new THREE.BoxGeometry(1.78, 1.56, 0.12), barrierMat);
+        barrier.position.set(0, 0.72, 0.02);
+        barrier.userData.ownsMat = barrierMat;
+        exitGroup.add(barrier);
+
+        coopSeal = {
+          pads: [builtPads[0], builtPads[1]],
+          barrier,
+          barrierMat,
+          unlocked: false,
+          charge: 0,
+          flashTimer: 0,
+        };
+      }
       playGroup.add(exitGroup);
 
       // Guardian Boss
@@ -2029,7 +2433,16 @@ export function GameCanvas({
         actionTimer: 0,
         shootTimer: 0,
         shootCooldown: 0,
-        invulnTimer: 3.5,
+        abilityCooldown: 0,
+        abilityMaxCooldown:
+          propsRef.current.selectedHero === 'kael'
+            ? 5
+            : propsRef.current.selectedHero === 'vex'
+              ? 6
+              : propsRef.current.selectedHero === 'torin'
+                ? 7
+                : 8,
+        invulnTimer: 0.25,
         dead: false,
         deathAnim: 'death-crush',
         voiceRing: p1Ring,
@@ -2060,7 +2473,9 @@ export function GameCanvas({
           actionTimer: 0,
           shootTimer: 0,
           shootCooldown: 0,
-          invulnTimer: 3.5,
+          abilityCooldown: 0,
+          abilityMaxCooldown: 6,
+          invulnTimer: 0.25,
           dead: false,
           deathAnim: 'death-crush',
           voiceRing: p2Ring,
@@ -2106,6 +2521,102 @@ export function GameCanvas({
       }
     };
 
+    const activateHeroAbility = (pl: PlayerState) => {
+      if (pl.dead || pl.abilityCooldown > 0 || wipeActive || levelFinished) return;
+      const hDef = getHeroById(pl.heroId);
+      pl.abilityCooldown = pl.abilityMaxCooldown;
+      pl.actionTimer = 0.35;
+      propsRef.current.onSfx('ability');
+
+      if (pl.heroId === 'lyra') {
+        pl.invulnTimer = Math.max(pl.invulnTimer, 2.5);
+        spawnBurst(pl.x, pl.y + 0.85, pl.z, '#4bf2ff', 22, 5.2);
+        setBanner('Lantern Pulse — Frost Shield active!', 1.8);
+        for (const s of runtimeSwitches) {
+          if (!s.active && Math.hypot(pl.x - s.def.x, pl.z - s.def.z) <= 3.6) {
+            s.active = true;
+            const m = s.gemMesh.material as THREE.MeshStandardMaterial;
+            m.color.set('#34d399');
+            m.emissive.set('#10b981');
+            spawnBurst(s.def.x, s.def.y + 0.9, s.def.z, '#34d399', 14, 3.8);
+            propsRef.current.onSfx('switch');
+            propsRef.current.onLocalWorldEvent('switch', s.def.id);
+          }
+        }
+      } else if (pl.heroId === 'kael') {
+        const fx = Math.sin(pl.yaw);
+        const fz = Math.cos(pl.yaw);
+        pl.vx = fx * 14.5;
+        pl.vz = fz * 14.5;
+        pl.invulnTimer = Math.max(pl.invulnTimer, 0.7);
+        spawnBurst(pl.x, pl.y + 0.55, pl.z, '#67e8f9', 18, 4.5);
+        setBanner('Frost Dash!', 1.2);
+      } else if (pl.heroId === 'vex') {
+        const baseAngle = pl.yaw;
+        for (const offset of [-0.31, 0, 0.31]) {
+          const ang = baseAngle + offset;
+          const nx = Math.sin(ang);
+          const nz = Math.cos(ang);
+          const bx = pl.x + nx * 0.58;
+          const by = pl.y + 0.95;
+          const bz = pl.z + nz * 0.58;
+          spawnProjectile(bx, by, bz, nx, 0, nz, false, hDef.accent);
+          if (pl === players[0]) {
+            propsRef.current.onLocalShoot({
+              heroId: pl.heroId,
+              x: bx,
+              y: by,
+              z: bz,
+              dx: nx,
+              dy: 0,
+              dz: nz,
+            });
+          }
+        }
+        pl.shootTimer = 0.28;
+        spawnBurst(pl.x, pl.y + 0.95, pl.z, '#38f6ff', 14, 3.8);
+        setBanner('Rune Volley!', 1.4);
+      } else {
+        screenShake = Math.max(screenShake, 0.42);
+        spawnBurst(pl.x, pl.y + 0.35, pl.z, '#fbbf24', 26, 6.2);
+        setBanner('Seismic Slam!', 1.5);
+        for (const t of runtimeTargets) {
+          if (!t.destroyed && Math.hypot(pl.x - t.x, pl.z - t.z) <= 4.5) {
+            t.destroyed = true;
+            t.group.visible = false;
+            spawnBurst(t.x, t.y, t.z, '#f472b6', 14, 4.5);
+            propsRef.current.onSfx('targetHit');
+            propsRef.current.onLocalWorldEvent('target', t.def.id);
+          }
+        }
+        for (const tur of runtimeTurrets) {
+          if (!tur.destroyed && Math.hypot(pl.x - tur.def.x, pl.z - tur.def.z) <= 4.5) {
+            tur.destroyed = true;
+            tur.group.visible = false;
+            spawnBurst(tur.def.x, tur.def.y + 0.6, tur.def.z, '#fb923c', 16, 4.8);
+            propsRef.current.onSfx('targetHit');
+            propsRef.current.onLocalWorldEvent('turret', tur.def.id);
+          }
+        }
+        if (bossDef && bossRig && !bossDefeated && bossState === 'vulnerable') {
+          const bp = bossRig.group.position;
+          if (Math.hypot(pl.x - bp.x, pl.z - bp.z) <= 4.8) {
+            bossHp -= 1;
+            propsRef.current.onSfx('guardianHit');
+            propsRef.current.onLocalWorldEvent('bossHit', bossDef.id, 1);
+            if (bossHp <= 0) {
+              bossDefeated = true;
+              bossState = 'defeat';
+              bossShieldUp = false;
+              propsRef.current.onSfx('guardianDefeat');
+              setBanner(`${bossDef.name} defeated! Enter the glowing gate!`);
+            }
+          }
+        }
+      }
+      emitHud(true);
+    };
+
     // Bridge for real-time WebSocket multiplayer events
     bridgeRef.current = {
       pushRemoteShot: (evt) => {
@@ -2124,6 +2635,11 @@ export function GameCanvas({
       },
       prepareRespawnKeepProgress: () => {
         pendingKeepProgress = true;
+      },
+      triggerShowcaseReaction: () => {
+        const expr = showcaseRig?.triggerReaction?.() ?? null;
+        if (expr) propsRef.current.onShowcaseReaction?.(expr);
+        return expr;
       },
       clearLevelProgress: () => {
         savedProgress = null;
@@ -2184,6 +2700,7 @@ export function GameCanvas({
         if (action === 'jump') virtualJumpQueued = true;
         else if (action === 'interact') virtualInteractQueued = true;
         else if (action === 'shoot') virtualShootQueued = true;
+        else if (action === 'ability') virtualAbilityQueued = true;
       },
     };
 
@@ -2211,6 +2728,9 @@ export function GameCanvas({
         }
         paintSky('#050b19', '#0b1936');
         aurora.setStyle('#2df5d6', '#4ea1ff', '#b97aff', 0.92);
+        controls.minDistance = 4.2;
+        controls.maxPolarAngle = Math.PI * 0.445;
+        controls.minPolarAngle = Math.PI * 0.14;
         camera.position.set(14.0, 11.0, 14.0);
         controls.target.set(-0.2, 1.8, -0.2);
         controls.enableRotate = true;
@@ -2226,26 +2746,30 @@ export function GameCanvas({
         scene.background = new THREE.Color('#060f24');
         if (scene.fog instanceof THREE.FogExp2) {
           scene.fog.color.set('#07122a');
-          scene.fog.density = 0.015;
+          scene.fog.density = 0.012;
         }
-        paintSky('#060f24', '#13264c');
+        paintSky('#08142e', '#17305c');
         aurora.setStyle('#2df5d6', '#4ea1ff', '#c084fc', 0.72);
-        showcaseRig =
-          p.showcase.kind === 'hero'
-            ? createHeroModel(p.showcase.id as HeroId)
-            : createGuardianModel(p.showcase.id as GuardianId);
-        showcaseRig.group.position.set(0, 0.12, 0);
         const isGuardian = p.showcase.kind === 'guardian';
+        showcaseRig = isGuardian
+          ? createGuardianModel(p.showcase.id as GuardianId)
+          : createHeroModel(p.showcase.id as HeroId);
+        showcaseRig.setShieldVisible?.(false);
+        showcaseRig.group.position.set(0, 0.12, 0);
+        showcaseRig.group.rotation.y = 0;
         showcaseRig.group.scale.setScalar(isGuardian ? 0.95 : 1.35);
         showcaseGroup.add(showcaseRig.group);
 
-        camera.position.set(isGuardian ? 5.8 : 4.1, isGuardian ? 3.2 : 2.38, isGuardian ? 6.6 : 5.4);
-        controls.target.set(0, isGuardian ? 1.8 : 1.32, 0);
+        controls.minDistance = 2.4;
+        controls.maxPolarAngle = Math.PI * 0.54;
+        controls.minPolarAngle = Math.PI * 0.12;
         controls.enableRotate = true;
-        controls.autoRotate = !isSoftwareGl;
-        controls.autoRotateSpeed = 0.55;
-        controls.update();
+        controls.autoRotate = false;
+        frameShowcaseCamera(isGuardian);
       } else if (p.mode === 'play' && p.activeLevel) {
+        controls.minDistance = 4.2;
+        controls.maxPolarAngle = Math.PI * 0.445;
+        controls.minPolarAngle = Math.PI * 0.14;
         controls.autoRotate = false;
         controls.enableRotate = true;
         const keep = pendingKeepProgress && savedProgress?.levelId === p.activeLevel.id;
@@ -2286,7 +2810,12 @@ export function GameCanvas({
         firePlayerBolt(p0, aimPoint.x - p0.x, aimPoint.z - p0.z);
       }
     };
+    let showcaseDownPos: { x: number; y: number; t: number } | null = null;
     const onPointerDown = (e: PointerEvent) => {
+      if (propsRef.current.mode === 'showcase') {
+        showcaseDownPos = { x: e.clientX, y: e.clientY, t: performance.now() };
+        return;
+      }
       if (propsRef.current.mode !== 'play' || propsRef.current.paused || wipeActive) {
         return;
       }
@@ -2298,6 +2827,18 @@ export function GameCanvas({
       fireBoltAtClient(e.clientX, e.clientY);
     };
     const onPointerUp = (e: PointerEvent) => {
+      if (propsRef.current.mode === 'showcase' && showcaseDownPos) {
+        const dist = Math.hypot(e.clientX - showcaseDownPos.x, e.clientY - showcaseDownPos.y);
+        const elapsedMs = performance.now() - showcaseDownPos.t;
+        showcaseDownPos = null;
+        const maxDist = e.pointerType === 'touch' ? 22 : 14;
+        const maxElapsed = e.pointerType === 'touch' ? 500 : 400;
+        if (dist < maxDist && elapsedMs < maxElapsed) {
+          const expr = showcaseRig?.triggerReaction?.();
+          if (expr) propsRef.current.onShowcaseReaction?.(expr);
+        }
+        return;
+      }
       if (e.pointerType !== 'touch' || !touchDownPos || touchDownPos.id !== e.pointerId) return;
       const dist = Math.hypot(e.clientX - touchDownPos.x, e.clientY - touchDownPos.y);
       const elapsedMs = performance.now() - touchDownPos.t;
@@ -2309,6 +2850,7 @@ export function GameCanvas({
     };
     const onPointerCancel = () => {
       touchDownPos = null;
+      showcaseDownPos = null;
     };
 
     window.addEventListener('keydown', onKeyDown);
@@ -2323,6 +2865,9 @@ export function GameCanvas({
       camera.aspect = Math.max(1, entry.contentRect.width) / Math.max(1, entry.contentRect.height);
       camera.updateProjectionMatrix();
       renderer.setSize(entry.contentRect.width, entry.contentRect.height);
+      if (propsRef.current.mode === 'showcase') {
+        frameShowcaseCamera(propsRef.current.showcase.kind === 'guardian');
+      }
     });
     resizeObserver.observe(container);
 
@@ -2392,6 +2937,8 @@ export function GameCanvas({
         return;
       }
 
+      levelElapsedSec += dt;
+
       // 1. Platforms
       for (const rp of runtimePlatforms) {
         const d = rp.def;
@@ -2455,22 +3002,22 @@ export function GameCanvas({
           spawnBurst(d.cx, d.cy - 0.35, d.cz, '#cbd5e1', 8, 3.2);
         }
 
-        // Check SQUISH DEATH on players caught between closing walls!
+        // Check SQUISH DEATH on players caught between closing walls or struck by a slamming wall face!
+        const wallClosing = cw.curGap < cw.prevGap;
         for (const pl of players) {
           if (pl.invulnTimer > 0 || pl.dead) continue;
           const relAlong = d.axis === 'x' ? Math.abs(pl.x - d.cx) : Math.abs(pl.z - d.cz);
           const relAcross = d.axis === 'x' ? Math.abs(pl.z - d.cz) : Math.abs(pl.x - d.cx);
           const relY = Math.abs(pl.y + 0.55 - d.cy);
-          if (relAcross < d.wallWidth * 0.5 && relY < d.wallHeight * 0.58) {
-            if (relAlong < cw.curGap + 0.22 && cw.curGap < 0.48) {
+          if (relAcross < d.wallWidth * 0.5 + 0.2 && relY < d.wallHeight * 0.62) {
+            const pinched = relAlong < cw.curGap + 0.32 && cw.curGap < 0.65;
+            const slammedByWall =
+              wallClosing &&
+              relAlong >= cw.curGap - 0.12 &&
+              relAlong <= cw.curGap + d.wallThickness + 0.24;
+            if (pinched || slammedByWall) {
               triggerTeamWipe(pl, pl.name, 'SQUISHED BETWEEN MOVING WALLS', 'death-crush');
               return;
-            }
-            // Push gently inward if touching closing inner face before fatal pinch
-            if (relAlong > cw.curGap - 0.18 && relAlong < cw.curGap + d.wallThickness + 0.22) {
-              const pushSign = (d.axis === 'x' ? pl.x - d.cx : pl.z - d.cz) >= 0 ? -1 : 1;
-              if (d.axis === 'x') pl.x = d.cx - pushSign * Math.max(0.1, cw.curGap - 0.2);
-              else pl.z = d.cz - pushSign * Math.max(0.1, cw.curGap - 0.2);
             }
           }
         }
@@ -2529,13 +3076,14 @@ export function GameCanvas({
           tur.laser.visible = false;
           tur.warned = false;
           tur.fireTimer = tur.def.fireInterval * (0.85 + Math.random() * 0.3);
-          const len = Math.hypot(dx, dz) || 1;
+          const dy = THREE.MathUtils.clamp((target.y + 0.72) - (tur.def.y + 0.75), -4.5, 4.5);
+          const len = Math.hypot(dx, dy, dz) || 1;
           spawnProjectile(
             tur.def.x + (dx / len) * 0.65,
             tur.def.y + 0.75,
             tur.def.z + (dz / len) * 0.65,
             dx / len,
-            0,
+            dy / len,
             dz / len,
             true,
             '#ff2e63'
@@ -2559,8 +3107,8 @@ export function GameCanvas({
               pl.invulnTimer <= 0 &&
               !pl.dead &&
               !inSafe(pl.x, pl.z) &&
-              Math.hypot(pl.x - d.x, pl.z - d.z) < d.radius * 0.9 &&
-              Math.abs(pl.y - d.y) < 1.05
+              Math.hypot(pl.x - d.x, pl.z - d.z) < d.radius * 0.98 &&
+              Math.abs(pl.y - d.y) < 1.25
             ) {
               triggerTeamWipe(pl, pl.name, 'IMPALED BY AMBUSH SPIKES', 'death-crush');
               return;
@@ -2618,8 +3166,8 @@ export function GameCanvas({
               pl.invulnTimer <= 0 &&
               !pl.dead &&
               !inSafe(pl.x, pl.z) &&
-              Math.hypot(pr.x - pl.x, pr.z - pl.z) < 0.56 &&
-              Math.abs(pr.y - (pl.y + 0.75)) < 0.95
+              Math.hypot(pr.x - pl.x, pr.z - pl.z) < 0.68 &&
+              Math.abs(pr.y - (pl.y + 0.75)) < 1.15
             ) {
               remove = true;
               triggerTeamWipe(pl, pl.name, 'OBLITERATED BY TURRET FIRE', 'death-blast');
@@ -2771,6 +3319,127 @@ export function GameCanvas({
         tb.borderMat.opacity = tb.open ? 0.22 : 0.55;
       }
 
+      // 6b2. Multiplayer Twin Co-op Exit Seal (requires 2 DISTINCT players holding both pads simultaneously; zero text hints)
+      if (coopSeal && !coopSeal.unlocked) {
+        if (coopSeal.flashTimer > 0) coopSeal.flashTimer = Math.max(0, coopSeal.flashTimer - dt);
+        const actors: Array<{ id: string; x: number; y: number; z: number }> = [];
+        for (let i = 0; i < players.length; i++) {
+          const pl = players[i];
+          if (!pl.dead) actors.push({ id: `local-${i}`, x: pl.x, y: pl.y, z: pl.z });
+        }
+        remotePeers.forEach((peer, peerId) => {
+          if (!peer.anim.startsWith('death-')) {
+            actors.push({ id: peerId, x: peer.targetX, y: peer.targetY, z: peer.targetZ });
+          }
+        });
+
+        const idsOnA = new Set<string>();
+        const idsOnB = new Set<string>();
+        const padA = coopSeal.pads[0];
+        const padB = coopSeal.pads[1];
+        for (const a of actors) {
+          if (Math.hypot(a.x - padA.x, a.z - padA.z) <= padA.radius + 0.34 && Math.abs(a.y - padA.y) < 1.35) {
+            idsOnA.add(a.id);
+          }
+          if (Math.hypot(a.x - padB.x, a.z - padB.z) <= padB.radius + 0.34 && Math.abs(a.y - padB.y) < 1.35) {
+            idsOnB.add(a.id);
+          }
+        }
+        const heldA = idsOnA.size > 0;
+        const heldB = idsOnB.size > 0;
+
+        let distinctPair = false;
+        if (heldA && heldB) {
+          for (const aId of idsOnA) {
+            for (const bId of idsOnB) {
+              if (aId !== bId) {
+                distinctPair = true;
+                break;
+              }
+            }
+            if (distinctPair) break;
+          }
+        }
+
+        const states: boolean[] = [heldA, heldB];
+        for (let i = 0; i < 2; i++) {
+          const p = coopSeal.pads[i];
+          const otherHeld = states[1 - i];
+          const isHeld = states[i];
+          if (isHeld !== p.held) {
+            p.held = isHeld;
+            propsRef.current.onSfx('switch');
+            if (isHeld) spawnBurst(p.x, p.y + 0.35, p.z, '#34d399', 10, 3.2);
+          }
+          const hex = isHeld ? '#34d399' : p.idleHex;
+          p.padMat.color.set(hex);
+          p.padMat.emissive.set(hex);
+          p.padMat.emissiveIntensity = isHeld ? 1.55 : 0.72 + Math.sin(elapsed * 3.2 + i) * 0.25;
+          p.pad.position.y = isHeld ? 0.035 : 0.1;
+
+          const invitePulse = !isHeld && (otherHeld || coopSeal.flashTimer > 0 || exitUnlocked);
+          p.ringMat.color.set(hex);
+          p.ringMat.opacity = isHeld ? 0.96 : invitePulse ? 0.88 : 0.52 + Math.sin(elapsed * 2.8 + i) * 0.18;
+          const rScale = isHeld ? 1.04 : invitePulse ? 1.06 + Math.sin(elapsed * 7.5) * 0.14 : 1 + Math.sin(elapsed * 2.6 + i) * 0.05;
+          p.ring.scale.setScalar(rScale);
+
+          p.cableMat.color.set(hex);
+          p.cableMat.emissive.set(hex);
+          p.cableMat.emissiveIntensity = isHeld ? 1.65 : invitePulse ? 0.95 + Math.sin(elapsed * 6.5) * 0.3 : 0.4;
+          p.cableMat.opacity = isHeld ? 0.98 : invitePulse ? 0.86 : 0.46;
+
+          p.pillarMat.color.set(hex);
+          p.pillarMat.opacity = isHeld ? 0.28 + coopSeal.charge * 0.22 : invitePulse ? 0.14 + Math.sin(elapsed * 5.2) * 0.07 : 0.04;
+
+          p.ghost.visible = !isHeld;
+          p.ghost.position.y = 0.12 + Math.sin(elapsed * (otherHeld ? 5.2 : 2.5) + i * 1.4) * (otherHeld ? 0.14 : 0.07);
+          p.ghostMat.opacity = otherHeld || coopSeal.flashTimer > 0 ? 0.68 + Math.sin(elapsed * 7) * 0.22 : exitUnlocked ? 0.46 : 0.24;
+
+          p.lockMat.color.set(hex);
+          p.lockMat.emissive.set(hex);
+          p.lockMat.emissiveIntensity = isHeld ? 1.85 : coopSeal.flashTimer > 0 ? 2.1 : 1.05;
+          p.lockRing.position.y = 0.72 + (isHeld ? 0.22 : 0);
+          p.lockRing.rotation.z =
+            coopSeal.flashTimer > 0 && !isHeld
+              ? Math.sin(elapsed * 42) * 0.24
+              : isHeld
+                ? Math.sin(elapsed * 4) * 0.1
+                : 0;
+        }
+
+        coopSeal.barrier.visible = true;
+        coopSeal.barrierMat.opacity =
+          coopSeal.flashTimer > 0
+            ? 0.68 + Math.sin(elapsed * 30) * 0.15
+            : 0.32 + Math.sin(elapsed * 2.8) * 0.09;
+
+        if (distinctPair) {
+          coopSeal.charge = Math.min(1, coopSeal.charge + dt / 0.18);
+          if (coopSeal.charge >= 1) {
+            coopSeal.unlocked = true;
+            coopSeal.barrier.visible = false;
+            for (const pad of coopSeal.pads) {
+              pad.ghost.visible = false;
+              pad.lockRing.visible = false;
+              pad.padMat.color.set('#34d399');
+              pad.padMat.emissive.set('#10b981');
+              pad.ringMat.color.set('#34d399');
+              pad.cableMat.color.set('#34d399');
+              pad.cableMat.emissive.set('#10b981');
+              pad.cableMat.emissiveIntensity = 1.65;
+              pad.pillarMat.opacity = 0.08;
+              spawnBurst(pad.x, pad.y + 0.5, pad.z, '#34d399', 18, 4.8);
+            }
+            spawnBurst(exitPortalPos[0], exitPortalPos[1] + 0.65, exitPortalPos[2], '#fde047', 28, 6.2);
+            screenShake = Math.max(screenShake, 0.22);
+            propsRef.current.onSfx('worldUnlock');
+            propsRef.current.onLocalWorldEvent('coopUnlock', String(lvl.id), 1);
+          }
+        } else {
+          coopSeal.charge = Math.max(0, coopSeal.charge - dt * 2.2);
+        }
+      }
+
       // 6c. Snow Elevators (automatic ride with players on board; cycles smoothly top <-> bottom)
       for (const elev of runtimeElevators) {
         const d = elev.def;
@@ -2820,12 +3489,14 @@ export function GameCanvas({
         if (pl.actionTimer > 0) pl.actionTimer -= dt;
         if (pl.shootTimer > 0) pl.shootTimer -= dt;
         if (pl.shootCooldown > 0) pl.shootCooldown -= dt;
+        if (pl.abilityCooldown > 0) pl.abilityCooldown = Math.max(0, pl.abilityCooldown - dt);
 
         let ix = 0;
         let iz = 0;
         let jumpTrig = false;
         let interactTrig = false;
         let shootTrig = false;
+        let abilityTrig = false;
 
         if (idx === 0) {
           if (keys.has('KeyW') || keys.has('ArrowUp')) iz -= 1;
@@ -2837,9 +3508,11 @@ export function GameCanvas({
           jumpTrig = justPressed.has('Space') || virtualJumpQueued;
           interactTrig = justPressed.has('KeyE') || virtualInteractQueued;
           shootTrig = justPressed.has('KeyF') || virtualShootQueued;
+          abilityTrig = justPressed.has('KeyQ') || virtualAbilityQueued;
           virtualJumpQueued = false;
           virtualInteractQueued = false;
           virtualShootQueued = false;
+          virtualAbilityQueued = false;
         } else {
           if (keys.has('KeyI')) iz -= 1;
           if (keys.has('KeyK')) iz += 1;
@@ -2879,6 +3552,10 @@ export function GameCanvas({
 
         if (shootTrig) {
           firePlayerBolt(pl, Math.sin(pl.yaw), Math.cos(pl.yaw));
+        }
+
+        if (abilityTrig) {
+          activateHeroAbility(pl);
         }
 
         if (jumpTrig && (pl.grounded || pl.jumpsLeft > 0)) {
@@ -2975,10 +3652,19 @@ export function GameCanvas({
           }
         }
 
-        // Falling off the platforms into the deep snow below triggers respawn (completed tasks stay saved!)
-        if (pl.y < -0.68) {
-          triggerTeamWipe(pl, pl.name, 'FALLEN INTO THE FREEZING SNOW', 'death-fall');
-          return;
+        // Falling off the platforms lands safely on the flat snowfield so players can move freely.
+        const SNOW_GROUND_Y = -0.82;
+        if (pl.y <= SNOW_GROUND_Y && pl.vy <= 0) {
+          pl.y = SNOW_GROUND_Y;
+          pl.vy = 0;
+          pl.grounded = true;
+          pl.jumpsLeft = hDef.doubleJump ? 2 : 1;
+        }
+        const roamDist = Math.hypot(pl.x, pl.z);
+        if (roamDist > 26) {
+          const clampScale = 26 / roamDist;
+          pl.x *= clampScale;
+          pl.z *= clampScale;
         }
 
         // Pushable Ice Blocks
@@ -3126,21 +3812,41 @@ export function GameCanvas({
           }
         }
 
-        // Exit Portal Completion (requires Door Hold Button when present!)
+        // Exit Portal Completion (requires Door Hold Button when present + Twin Co-op Seal in multiplayer!)
         const needsDoorPlate = runtimeTeamPlates.some((tp) => tp.def.role === 'door');
         const doorReady = !needsDoorPlate || exitDoorOpen;
+        const coopReady = !coopSeal || coopSeal.unlocked;
         const distToExit = Math.hypot(pl.x - exitPortalPos[0], pl.z - exitPortalPos[2]);
-        if (distToExit < 1.5 && exitUnlocked && !doorReady && idx === 0) {
+        if (distToExit < 1.5 && exitUnlocked && !doorReady && idx === 0 && coopReady) {
           activePrompt = 'Have a teammate (or push a block) hold the Door Button!';
         }
-        if (exitUnlocked && doorReady && !levelFinished && distToExit < 1.35) {
+        // Physical ripple bounce-back when a player tries entering the locked multiplayer co-op gate (zero text!)
+        if (coopSeal && !coopSeal.unlocked && distToExit < 1.38 && Math.abs(pl.y - exitPortalPos[1]) < 1.6) {
+          coopSeal.flashTimer = 0.65;
+          const bx = pl.x - exitPortalPos[0];
+          const bz = pl.z - exitPortalPos[2];
+          const blen = Math.hypot(bx, bz) || 1;
+          pl.x = exitPortalPos[0] + (bx / blen) * 1.48;
+          pl.z = exitPortalPos[2] + (bz / blen) * 1.48;
+          pl.vx = (bx / blen) * 2.6;
+          pl.vz = (bz / blen) * 2.6;
+          spawnBurst(exitPortalPos[0], exitPortalPos[1] + 0.65, exitPortalPos[2], '#f59e0b', 8, 2.8);
+          propsRef.current.onSfx('switch');
+        }
+        if (exitUnlocked && doorReady && coopReady && !levelFinished && distToExit < 1.35) {
           levelFinished = true;
-          propsRef.current.onLevelComplete({
-            snowflakes: [...collectedIds.snowflakes],
-            gems: [...collectedIds.gems],
-            stars: [...collectedIds.stars],
-            surprises: [...collectedIds.surprises],
-          });
+          propsRef.current.onLevelComplete(
+            {
+              snowflakes: [...collectedIds.snowflakes],
+              gems: [...collectedIds.gems],
+              stars: [...collectedIds.stars],
+              surprises: [...collectedIds.surprises],
+            },
+            {
+              elapsedMs: Math.round(levelElapsedSec * 1000),
+              deaths: levelDeaths,
+            }
+          );
         }
 
         // Visual transform & expressive animation state
@@ -3230,7 +3936,7 @@ export function GameCanvas({
         if (t > 0.5 && t < 0.78) {
           ringMat.opacity = 0.78;
           h.body.position.y = h.def.y + (1 - (t - 0.5) / 0.28) * 2.8;
-        } else if (t >= 0.78 && t < 0.9) {
+        } else if (t >= 0.74 && t < 0.93) {
           ringMat.opacity = 0.96;
           h.body.position.y = h.def.y + 0.3;
           for (const pl of players) {
@@ -3238,8 +3944,8 @@ export function GameCanvas({
               pl.invulnTimer <= 0 &&
               !pl.dead &&
               !inSafe(pl.x, pl.z) &&
-              Math.hypot(pl.x - h.def.x, pl.z - h.def.z) < h.def.radius * 0.88 &&
-              Math.abs(pl.y - h.def.y) < 1.25
+              Math.hypot(pl.x - h.def.x, pl.z - h.def.z) < h.def.radius * 0.98 &&
+              Math.abs(pl.y - h.def.y) < 1.45
             ) {
               const cause =
                 h.def.kind === 'icicle'
@@ -3335,7 +4041,8 @@ export function GameCanvas({
         (!bossDef || bossDefeated);
 
       const hasDoorPlate = runtimeTeamPlates.some((tp) => tp.def.role === 'door');
-      const gateOpenNow = exitUnlocked && (!hasDoorPlate || exitDoorOpen);
+      const coopReadyNow = !coopSeal || coopSeal.unlocked;
+      const gateOpenNow = exitUnlocked && (!hasDoorPlate || exitDoorOpen) && coopReadyNow;
       if (exitVortex) {
         (exitVortex.material as THREE.MeshBasicMaterial).opacity = gateOpenNow
           ? 0.9
@@ -3344,17 +4051,19 @@ export function GameCanvas({
             : 0.12;
       }
       if (exitDoorBarrier) {
-        exitDoorBarrier.visible = !gateOpenNow;
+        exitDoorBarrier.visible = !gateOpenNow && (!coopSeal || coopSeal.unlocked);
       }
 
       if (reqMet && !exitUnlocked) {
         exitUnlocked = true;
         propsRef.current.onSfx('worldUnlock');
-        setBanner(
-          hasDoorPlate
-            ? 'Tasks done! Hold the Door Button so a teammate can enter the Exit Gate!'
-            : 'Exit portal unlocked! Reach the glowing archway alive!'
-        );
+        if (!coopSeal || coopSeal.unlocked) {
+          setBanner(
+            hasDoorPlate
+              ? 'Tasks done! Hold the Door Button so a teammate can enter the Exit Gate!'
+              : 'Exit portal unlocked! Reach the glowing archway alive!'
+          );
+        }
       }
 
       // Automatic Player-Tracking & Auto-Zoom Camera (tracks local + remote teammates!)
@@ -3468,9 +4177,10 @@ export function GameCanvas({
       }
 
       controls.update();
-      // Guarantee camera stays strictly above the snow-covered ground at all times
-      if (camera.position.y < 1.85) {
-        camera.position.y = 1.85;
+      // Keep camera above ground during menu/play while allowing eye-level face framing in showcase
+      const minCamY = p.mode === 'showcase' ? 0.45 : 1.85;
+      if (camera.position.y < minCamY) {
+        camera.position.y = minCamY;
       }
       renderer.render(scene, camera);
 
@@ -3482,6 +4192,7 @@ export function GameCanvas({
     return () => {
       disposed = true;
       bridgeRef.current = null;
+      qualitySignalRef.current = null;
       cancelAnimationFrame(frameId);
       window.clearTimeout(frameId);
       window.removeEventListener('keydown', onKeyDown);
@@ -3526,7 +4237,7 @@ export function GameCanvas({
       {contextLost && (
         <div className="absolute inset-0 z-30 flex items-center justify-center bg-[#060c1d]/95 p-6 text-center">
           <p className="text-sm text-slate-300">
-            WebGL display context was interrupted. Refresh the page to resume Snow Surprise.
+            WebGL display context was interrupted. Refresh the page to resume Pepelo-Snowy Adventure.
           </p>
         </div>
       )}

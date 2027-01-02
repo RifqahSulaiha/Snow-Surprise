@@ -9,6 +9,7 @@ import {
   extractBearerToken,
   handleApinatorAuth,
   handleAuthenticatedRoomAction,
+  handleClaimPlayerName,
   handleCreateRoom,
   handleJoinRoom,
   isAllowedOrigin,
@@ -155,6 +156,11 @@ async function startServer() {
         res.status(result.status).json(result.body);
         return;
       }
+      if (action === 'claimName') {
+        const result = await handleClaimPlayerName(body);
+        res.status(result.status).json(result.body);
+        return;
+      }
       const token = extractBearerToken(req.headers.authorization);
       const result = await handleAuthenticatedRoomAction(action, body, token);
       res.status(result.status).json(result.body);
@@ -261,7 +267,7 @@ export class ErrorOverlay {}
   });
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Snow Surprise server listening on port ${PORT}`);
+    console.log(`Pepelo-Snowy Adventure server listening on port ${PORT}`);
   });
 }
 

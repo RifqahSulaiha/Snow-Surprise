@@ -81,7 +81,7 @@ export function PWAInstallButton() {
             <div className="w-full max-w-sm rounded-2xl border border-cyan-400/30 bg-[#091226] p-5 text-left">
               <div className="flex items-center justify-between">
                 <h3 className="font-display text-base font-medium text-white">
-                  Install Snow Surprise
+                  Install Pepelo-Snowy Adventure
                 </h3>
                 <button
                   type="button"

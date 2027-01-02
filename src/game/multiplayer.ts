@@ -52,6 +52,7 @@ export interface RoomSnapshot {
   maxUnlockedLevel: number;
   status: 'waiting' | 'playing';
   runNonce: number;
+  hasPassword?: boolean;
   members: RemotePlayerSnapshot[];
   worldState: RoomWorldState;
 }
@@ -88,7 +89,7 @@ export interface LevelRestartEvent {
 
 export interface WorldEventMessage {
   senderId: string;
-  kind: 'switch' | 'target' | 'turret' | 'collectible' | 'surprise' | 'block' | 'bossHit';
+  kind: 'switch' | 'target' | 'turret' | 'collectible' | 'surprise' | 'block' | 'bossHit' | 'coopUnlock';
   id: string;
   value?: number;
 }
@@ -97,6 +98,7 @@ export interface MultiplayerCallbacks {
   onRoomUpdate?: (room: RoomSnapshot | null, selfId: string | null) => void;
   onRoomStarted?: (room: RoomSnapshot, levelId: number, runNonce: number) => void;
   onRoomError?: (message: string) => void;
+  onPasswordRequired?: (info: { roomName: string; roomCode?: string; error: string }) => void;
   onChatMessage?: (msg: ChatMessage) => void;
   onChatHistory?: (msgs: ChatMessage[]) => void;
   onPlayerState?: (
@@ -159,6 +161,7 @@ const VALID_WORLD_KINDS = new Set([
   'surprise',
   'block',
   'bossHit',
+  'coopUnlock',
 ]);
 
 function safeHero(v: unknown): HeroId {
@@ -742,6 +745,7 @@ export class MultiplayerClient {
   public async createRoom(params: {
     name: string;
     roomName: string;
+    password?: string;
     heroId: HeroId;
     maxMembers: number;
     levelId: number;
@@ -758,6 +762,7 @@ export class MultiplayerClient {
       this.callbacks.onRoomError?.('Please enter a valid Room Name (2-32 characters).');
       return;
     }
+    const cleanedPassword = (params.password || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 64);
     this.selfName = cleanText(params.name, 20) || 'Explorer';
     this.selfHero = params.heroId;
     this.setActionPending('create');
@@ -766,6 +771,7 @@ export class MultiplayerClient {
         action: 'create',
         name: this.selfName,
         roomName: cleanedRoomName,
+        ...(cleanedPassword ? { password: cleanedPassword } : {}),
         heroId: params.heroId,
         maxMembers: params.maxMembers,
       });
@@ -792,28 +798,48 @@ export class MultiplayerClient {
   }
 
   public async joinRoom(params: {
-    roomCode: string;
+    roomCode?: string;
+    roomName?: string;
+    password?: string;
     name: string;
     heroId: HeroId;
   }): Promise<void> {
     if (this.actionPending) return;
-    const cleaned = params.roomCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-    if (cleaned.length < 4) {
-      this.callbacks.onRoomError?.('Enter a valid room code (4-8 characters).');
+    const cleanedCode = (params.roomCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+    const cleanedName = (params.roomName || '')
+      .replace(/[\u0000-\u001F\u007F<>]/g, '')
+      .replace(/[^a-zA-Z0-9 _'-]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 32);
+    if (cleanedName.length < 2 && cleanedCode.length < 4) {
+      this.callbacks.onRoomError?.('Enter a room name or select an open room.');
       return;
     }
+    const cleanedPassword = (params.password || '').replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 64);
     this.selfName = cleanText(params.name, 20) || 'Explorer';
     this.selfHero = params.heroId;
     this.setActionPending('join');
     try {
       const { ok, data } = await this.apiPost({
         action: 'join',
-        roomCode: cleaned,
+        ...(cleanedName.length >= 2 ? { roomName: cleanedName } : {}),
+        ...(cleanedCode.length >= 4 ? { roomCode: cleanedCode } : {}),
+        ...(cleanedPassword ? { password: cleanedPassword } : {}),
         name: this.selfName,
         heroId: params.heroId,
       });
       if (!ok || !data.room) {
-        this.callbacks.onRoomError?.(String(data.error || 'Could not join room.'));
+        const message = String(data.error || 'Could not join room.');
+        if (data.passwordRequired === true && this.callbacks.onPasswordRequired) {
+          this.callbacks.onPasswordRequired({
+            roomName: typeof data.roomName === 'string' && data.roomName ? data.roomName : cleanedName || cleanedCode,
+            roomCode: typeof data.roomCode === 'string' && data.roomCode ? data.roomCode : cleanedCode || undefined,
+            error: message,
+          });
+        } else {
+          this.callbacks.onRoomError?.(message);
+        }
         return;
       }
       this.selfId = String(data.playerId || '');

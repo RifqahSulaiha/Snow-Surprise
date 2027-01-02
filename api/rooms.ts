@@ -4,6 +4,7 @@ import {
   checkRateLimit,
   extractBearerToken,
   handleAuthenticatedRoomAction,
+  handleClaimPlayerName,
   handleCreateRoom,
   handleJoinRoom,
   isAllowedOrigin,
@@ -87,6 +88,11 @@ export default async function handler(req: VercelReq, res: ServerResponse): Prom
       }
       if (action === 'join') {
         const result = await handleJoinRoom(body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      if (action === 'claimName') {
+        const result = await handleClaimPlayerName(body);
         sendJson(res, result.status, result.body);
         return;
       }

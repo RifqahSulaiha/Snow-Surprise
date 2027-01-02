@@ -21,8 +21,8 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Snow Surprise',
-          short_name: 'SnowSurprise',
+          name: 'Pepelo-Snowy Adventure',
+          short_name: 'PepeloSnowy',
           description: 'A 20-level 3D winter co-op adventure game.',
           theme_color: '#060c1d',
           background_color: '#050b19',

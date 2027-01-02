@@ -17,10 +17,20 @@ export type CharacterAnimState =
   | 'death-fall'
   | 'celebrate';
 
+export type FaceExpression =
+  | 'neutral'
+  | 'happy'
+  | 'wink'
+  | 'surprised'
+  | 'determined'
+  | 'laugh'
+  | 'cool';
+
 export interface AnimatedRig {
   group: THREE.Group;
   update: (elapsed: number, state: CharacterAnimState, moveSpeed?: number) => void;
   setShieldVisible?: (visible: boolean) => void;
+  triggerReaction?: () => FaceExpression;
   dispose: () => void;
 }
 
@@ -361,86 +371,202 @@ function buildFrostLantern(metalMat: THREE.Material, glassMat: THREE.Material): 
   return g;
 }
 
-// Sculpted realistic human-proportioned head (jawline, nose bridge, brows, layered eyes, ears)
+interface FaceControls {
+  leftEye: THREE.Group;
+  rightEye: THREE.Group;
+  leftIris: THREE.Group;
+  rightIris: THREE.Group;
+  leftLid: THREE.Mesh;
+  rightLid: THREE.Mesh;
+  leftBrow: THREE.Mesh;
+  rightBrow: THREE.Mesh;
+  mouthGroup: THREE.Group;
+  mouthInner: THREE.Mesh;
+  leftLipCorner: THREE.Mesh;
+  rightLipCorner: THREE.Mesh;
+  leftCheekMat: THREE.MeshBasicMaterial;
+  rightCheekMat: THREE.MeshBasicMaterial;
+  baseBrowY: number;
+  baseLipColor: string;
+}
+
+// Sculpted realistic human-proportioned head with expressive articulated facial features
 function buildRealisticHead(
   skinMat: THREE.Material,
   irisColor: string,
   lipColor: string,
   browColor: string,
   scar: boolean
-): THREE.Group {
+): { head: THREE.Group; face: FaceControls } {
   const head = new THREE.Group();
-  // Oval cranial base with subtle jaw narrowing
-  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.175, 22, 18), skinMat);
-  skull.scale.set(0.92, 1.08, 0.98);
+  // Oval cranial base with soft cheek fullness & subtle jaw narrowing
+  const skull = new THREE.Mesh(new THREE.SphereGeometry(0.175, 24, 20), skinMat);
+  skull.scale.set(0.93, 1.07, 0.98);
   skull.castShadow = true;
   head.add(skull);
 
-  const jaw = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), skinMat);
-  jaw.scale.set(0.88, 0.85, 0.82);
-  jaw.position.set(0, -0.095, 0.04);
+  const jaw = new THREE.Mesh(new THREE.SphereGeometry(0.132, 18, 14), skinMat);
+  jaw.scale.set(0.89, 0.84, 0.84);
+  jaw.position.set(0, -0.092, 0.04);
   head.add(jaw);
 
-  // Subtle nose bridge & tip
-  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.028, 0.08, 6), skinMat);
-  nose.rotation.x = Math.PI * 0.42;
-  nose.position.set(0, -0.015, 0.17);
-  head.add(nose);
+  // Subtle nose bridge & rounded tip
+  const noseBridge = new THREE.Mesh(new THREE.BoxGeometry(0.028, 0.056, 0.036), skinMat);
+  noseBridge.position.set(0, 0.002, 0.162);
+  noseBridge.rotation.x = -0.22;
+  head.add(noseBridge);
 
-  // Ears
-  for (const sx of [-0.155, 0.155]) {
-    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.036, 8, 8), skinMat);
-    ear.scale.set(0.5, 1.15, 0.8);
+  const noseTip = new THREE.Mesh(new THREE.SphereGeometry(0.024, 12, 10), skinMat);
+  noseTip.scale.set(1.1, 0.86, 0.95);
+  noseTip.position.set(0, -0.024, 0.181);
+  head.add(noseTip);
+
+  // Rosy cold-kissed cheeks that warm up during happy/wink/laugh reactions
+  const leftCheekMat = new THREE.MeshBasicMaterial({
+    color: '#e8797b',
+    transparent: true,
+    opacity: 0.22,
+    depthWrite: false,
+  });
+  const rightCheekMat = leftCheekMat.clone();
+  for (const [sx, mat] of [
+    [-0.088, leftCheekMat],
+    [0.088, rightCheekMat],
+  ] as const) {
+    const cheek = new THREE.Mesh(new THREE.CircleGeometry(0.032, 14), mat);
+    cheek.position.set(sx, -0.032, 0.156);
+    cheek.rotation.y = sx < 0 ? -0.42 : 0.42;
+    cheek.scale.set(1.25, 0.72, 1);
+    head.add(cheek);
+  }
+
+  // Ears with subtle inner shape
+  for (const sx of [-0.158, 0.158]) {
+    const ear = new THREE.Mesh(new THREE.SphereGeometry(0.038, 10, 10), skinMat);
+    ear.scale.set(0.48, 1.18, 0.78);
     ear.position.set(sx, -0.01, -0.01);
     head.add(ear);
   }
 
-  // Layered realistic eyes (sclera + iris + pupil + specular catchlight)
-  const scleraMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.2 });
-  const irisMat = new THREE.MeshStandardMaterial({ color: irisColor, roughness: 0.2 });
-  const pupilMat = new THREE.MeshBasicMaterial({ color: '#0b0f19' });
+  // Layered realistic eyes (sclera + moving iris/pupil/dual catchlights + lashline + blinking eyelid)
+  const scleraMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.18 });
+  const irisMat = new THREE.MeshStandardMaterial({ color: irisColor, roughness: 0.15, metalness: 0.08 });
+  const pupilMat = new THREE.MeshBasicMaterial({ color: '#090d16' });
   const glintMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
-  const browMat = new THREE.MeshStandardMaterial({ color: browColor, roughness: 0.82 });
-  const lipMat = new THREE.MeshStandardMaterial({ color: lipColor, roughness: 0.52 });
+  const lashMat = new THREE.MeshBasicMaterial({ color: '#1a151c' });
+  const browMat = new THREE.MeshStandardMaterial({ color: browColor, roughness: 0.78 });
+  const lipMat = new THREE.MeshStandardMaterial({ color: lipColor, roughness: 0.44 });
+  const mouthCavityMat = new THREE.MeshBasicMaterial({ color: '#4d1924' });
 
-  for (const sx of [-0.056, 0.056]) {
-    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.03, 12, 10), scleraMat);
-    eye.scale.set(1.05, 0.78, 0.55);
-    eye.position.set(sx, 0.018, 0.145);
-    head.add(eye);
+  const makeEye = (sx: number) => {
+    const eyeGroup = new THREE.Group();
+    eyeGroup.position.set(sx, 0.02, 0.145);
 
-    const iris = new THREE.Mesh(new THREE.CircleGeometry(0.017, 12), irisMat);
-    iris.position.set(sx, 0.018, 0.163);
-    head.add(iris);
+    const sclera = new THREE.Mesh(new THREE.SphereGeometry(0.032, 14, 12), scleraMat);
+    sclera.scale.set(1.08, 0.84, 0.56);
+    eyeGroup.add(sclera);
 
-    const pupil = new THREE.Mesh(new THREE.CircleGeometry(0.009, 10), pupilMat);
-    pupil.position.set(sx, 0.018, 0.165);
-    head.add(pupil);
+    const irisGroup = new THREE.Group();
+    irisGroup.position.set(0, 0, 0.018);
 
-    const glint = new THREE.Mesh(new THREE.CircleGeometry(0.005, 8), glintMat);
-    glint.position.set(sx + 0.006, 0.025, 0.167);
-    head.add(glint);
+    const iris = new THREE.Mesh(new THREE.CircleGeometry(0.019, 14), irisMat);
+    irisGroup.add(iris);
 
-    const brow = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.016, 0.02), browMat);
-    brow.position.set(sx, 0.062, 0.148);
-    brow.rotation.z = sx < 0 ? 0.08 : -0.08;
-    head.add(brow);
-  }
+    const pupil = new THREE.Mesh(new THREE.CircleGeometry(0.0105, 12), pupilMat);
+    pupil.position.z = 0.002;
+    irisGroup.add(pupil);
 
-  // Subtle mouth / lips
-  const lips = new THREE.Mesh(new THREE.BoxGeometry(0.062, 0.018, 0.02), lipMat);
-  lips.position.set(0, -0.075, 0.146);
-  head.add(lips);
+    const glint = new THREE.Mesh(new THREE.CircleGeometry(0.0055, 8), glintMat);
+    glint.position.set(0.0065, 0.007, 0.004);
+    irisGroup.add(glint);
+
+    const glint2 = new THREE.Mesh(new THREE.CircleGeometry(0.0028, 6), glintMat);
+    glint2.position.set(-0.006, -0.0055, 0.004);
+    irisGroup.add(glint2);
+
+    eyeGroup.add(irisGroup);
+
+    // Curved upper lashline for clearer expression reading
+    const lash = new THREE.Mesh(new THREE.BoxGeometry(0.068, 0.0085, 0.016), lashMat);
+    lash.position.set(0, 0.024, 0.014);
+    eyeGroup.add(lash);
+
+    // Animated skin-colored upper eyelid for natural blinks & winks
+    const lid = new THREE.Mesh(new THREE.BoxGeometry(0.074, 0.056, 0.024), skinMat);
+    lid.position.set(0, 0.028, 0.013);
+    lid.scale.y = 0.06;
+    eyeGroup.add(lid);
+
+    head.add(eyeGroup);
+    return { eyeGroup, irisGroup, lid };
+  };
+
+  const left = makeEye(-0.056);
+  const right = makeEye(0.056);
+
+  // Articulated 3D eyebrows
+  const baseBrowY = 0.068;
+  const leftBrow = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.018, 0.022), browMat);
+  leftBrow.position.set(-0.056, baseBrowY, 0.15);
+  leftBrow.rotation.z = 0.07;
+  head.add(leftBrow);
+
+  const rightBrow = new THREE.Mesh(new THREE.BoxGeometry(0.072, 0.018, 0.022), browMat);
+  rightBrow.position.set(0.056, baseBrowY, 0.15);
+  rightBrow.rotation.z = -0.07;
+  head.add(rightBrow);
+
+  // Expressive articulated mouth (center lip, upturned corners, expandable inner cavity)
+  const mouthGroup = new THREE.Group();
+  mouthGroup.position.set(0, -0.076, 0.148);
+
+  const lips = new THREE.Mesh(new THREE.BoxGeometry(0.056, 0.015, 0.022), lipMat);
+  mouthGroup.add(lips);
+
+  const leftLipCorner = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.012, 0.02), lipMat);
+  leftLipCorner.position.set(-0.032, 0.002, -0.002);
+  mouthGroup.add(leftLipCorner);
+
+  const rightLipCorner = new THREE.Mesh(new THREE.BoxGeometry(0.026, 0.012, 0.02), lipMat);
+  rightLipCorner.position.set(0.032, 0.002, -0.002);
+  mouthGroup.add(rightLipCorner);
+
+  const mouthInner = new THREE.Mesh(new THREE.CircleGeometry(0.025, 14), mouthCavityMat);
+  mouthInner.position.set(0, -0.002, 0.008);
+  mouthInner.scale.set(1.0, 0.01, 1.0);
+  mouthGroup.add(mouthInner);
+
+  head.add(mouthGroup);
 
   if (scar) {
     const scarMat = new THREE.MeshBasicMaterial({ color: '#c4867d' });
     const mark = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.085, 0.012), scarMat);
-    mark.position.set(0.085, -0.025, 0.142);
+    mark.position.set(0.088, -0.025, 0.145);
     mark.rotation.z = 0.25;
     head.add(mark);
   }
 
-  return head;
+  return {
+    head,
+    face: {
+      leftEye: left.eyeGroup,
+      rightEye: right.eyeGroup,
+      leftIris: left.irisGroup,
+      rightIris: right.irisGroup,
+      leftLid: left.lid,
+      rightLid: right.lid,
+      leftBrow,
+      rightBrow,
+      mouthGroup,
+      mouthInner,
+      leftLipCorner,
+      rightLipCorner,
+      leftCheekMat,
+      rightCheekMat,
+      baseBrowY,
+      baseLipColor: lipColor,
+    },
+  };
 }
 
 // ======================= ALL 4 EXACT TURNAROUND HEROES =======================
@@ -924,7 +1050,7 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
   root.add(torsoGroup);
 
   // 5. Realistic Sculpted Head + Hair / Hoods / Goggles / Beard / Braids
-  const head = buildRealisticHead(
+  const { head, face } = buildRealisticHead(
     skinMat,
     heroId === 'vex' ? '#63804d' : heroId === 'lyra' ? '#4a3525' : '#4a3728',
     heroId === 'vex' || heroId === 'lyra' ? '#b86c67' : '#a86f60',
@@ -1075,15 +1201,50 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
   heroLight.position.set(heroId === 'kael' ? 0.45 : -0.45, 0.9, 0.45);
   group.add(heroLight);
 
+  const reactionSequence: FaceExpression[] = [
+    'happy',
+    'wink',
+    'surprised',
+    'determined',
+    'laugh',
+    'cool',
+  ];
+  let reactionIdx = 0;
+  let activeReaction: FaceExpression | null = null;
+  let reactionTimer = 0;
+  let blinkCooldown = 1.6 + Math.random() * 2.4;
+  let blinkTimer = 0;
+
   let prevElapsed = 0;
   const damp = (curr: number, target: number, lambda: number, dt: number) =>
     THREE.MathUtils.lerp(curr, target, 1 - Math.exp(-lambda * dt));
 
   return {
     group,
+    triggerReaction: () => {
+      const next = reactionSequence[reactionIdx % reactionSequence.length];
+      reactionIdx += 1;
+      activeReaction = next;
+      reactionTimer = 1.25;
+      return next;
+    },
     update: (elapsed: number, state: CharacterAnimState, moveSpeed = 1) => {
       const dt = Math.min(0.08, Math.max(0.008, elapsed - prevElapsed || 0.016));
       prevElapsed = elapsed;
+
+      if (reactionTimer > 0) {
+        reactionTimer = Math.max(0, reactionTimer - dt);
+        if (reactionTimer === 0) activeReaction = null;
+      }
+
+      // Natural periodic blinking
+      blinkCooldown -= dt;
+      if (blinkCooldown <= 0) {
+        blinkTimer = 0.14;
+        blinkCooldown = 2.6 + Math.random() * 2.8;
+      }
+      if (blinkTimer > 0) blinkTimer = Math.max(0, blinkTimer - dt);
+      const isBlinking = blinkTimer > 0;
 
       let targetLLeg = 0;
       let targetRLeg = 0;
@@ -1093,8 +1254,11 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
       let targetRArmZ = -0.04;
       let targetTorsoX = 0;
       let targetTorsoY = 0;
+      let targetTorsoZ = 0;
       let targetHeadX = 0;
       let targetHeadY = 0;
+      let targetHeadZ = 0;
+      let targetRootX = 0;
       let targetRootY = 0;
       let targetRootXRot = 0;
       let targetRootZRot = 0;
@@ -1158,7 +1322,6 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
         targetCapeX = 0.3;
         targetLight = 1.9;
       } else if (state === 'death-crush') {
-        // Horrific pancake flatten between slamming walls!
         const shudder = Math.sin(elapsed * 55) * 0.04;
         targetScaleX = bodyScaleX * 2.15;
         targetScaleY = bodyHeightScale * 0.15;
@@ -1172,7 +1335,6 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
         targetRLeg = 0.18;
         targetLight = 0.18;
       } else if (state === 'death-blast') {
-        // Violent thrown ragdoll tumble backward!
         targetRootXRot = -1.45 - Math.sin(elapsed * 14) * 0.15;
         targetRootZRot = Math.sin(elapsed * 11) * 0.35;
         targetRootY = 0.22 + Math.abs(Math.sin(elapsed * 10)) * 0.12;
@@ -1184,7 +1346,6 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
         targetRLeg = -0.55;
         targetLight = 0.25;
       } else if (state === 'death-fall') {
-        // Frantic flailing spiral into the abyss!
         targetRootXRot = elapsed * 5.2;
         targetRootY = -Math.sin(elapsed * 8) * 0.1;
         targetLArmX = -2.2 + Math.sin(elapsed * 26) * 0.65;
@@ -1201,19 +1362,191 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
         targetCapeX = 0.32;
         targetLight = 2.0 + Math.sin(elapsed * 8) * 0.4;
       } else {
-        // Expressive grounded idle with breathing, lantern sway & subtle look around
+        // Expressive grounded idle with breathing, gentle weight shift, shoulder roll & look-around
         const breath = Math.sin(elapsed * 2.1);
-        targetLArmX = -0.22 + Math.sin(elapsed * 1.55) * 0.06;
-        targetRArmX = 0.05 - Math.sin(elapsed * 1.55) * 0.05;
-        targetTorsoX = breath * 0.025;
-        targetHeadY = Math.sin(elapsed * 0.72) * 0.16;
-        targetHeadX = Math.sin(elapsed * 1.15) * 0.04;
-        targetRootY = breath * 0.018;
-        targetScaleX = bodyScaleX * (1 + breath * 0.012);
-        targetCapeX = 0.07 + Math.sin(elapsed * 2.0) * 0.05;
+        const sway = Math.sin(elapsed * 1.15);
+        targetRootX = sway * 0.032;
+        targetLArmX = -0.22 + Math.sin(elapsed * 1.55) * 0.08;
+        targetRArmX = 0.05 - Math.sin(elapsed * 1.55) * 0.07;
+        targetLArmZ = 0.05 + breath * 0.025;
+        targetRArmZ = -0.05 - breath * 0.025;
+        targetTorsoX = breath * 0.03;
+        targetTorsoZ = sway * 0.035;
+        targetHeadY = Math.sin(elapsed * 0.75) * 0.22;
+        targetHeadX = Math.sin(elapsed * 1.2) * 0.055;
+        targetHeadZ = sway * 0.04;
+        targetRootY = breath * 0.022;
+        targetScaleX = bodyScaleX * (1 + breath * 0.015);
+        targetCapeX = 0.08 + Math.sin(elapsed * 2.0) * 0.06;
       }
 
-      const blend = state.startsWith('death-') ? 22 : state === 'shoot' ? 24 : 14;
+      // Click-triggered lively body reaction overlay when viewing characters
+      const rPhase = reactionTimer / 1.25;
+      if (activeReaction && reactionTimer > 0 && !state.startsWith('death-')) {
+        const wave = Math.sin(elapsed * 18);
+        const hop = Math.sin(rPhase * Math.PI);
+        if (activeReaction === 'happy') {
+          targetRootY += hop * 0.16;
+          targetRArmX = -2.5 + wave * 0.32;
+          targetRArmZ = -0.35 - Math.abs(wave) * 0.16;
+          targetLArmX = -0.45 + Math.sin(elapsed * 8) * 0.12;
+          targetHeadZ = 0.16;
+          targetHeadX = -0.06;
+          targetTorsoY = Math.sin(elapsed * 9) * 0.14;
+          targetLight = 2.0;
+        } else if (activeReaction === 'wink') {
+          targetHeadZ = -0.22;
+          targetHeadY = 0.22;
+          targetTorsoZ = 0.08;
+          targetTorsoY = -0.18;
+          targetRArmX = -1.25;
+          targetRArmZ = -0.42;
+          targetLArmX = -0.25;
+          targetRootY += hop * 0.06;
+        } else if (activeReaction === 'surprised') {
+          targetRootY += hop * 0.2;
+          targetTorsoX = -0.16;
+          targetLArmX = -1.95;
+          targetRArmX = -1.95;
+          targetLArmZ = 0.45;
+          targetRArmZ = -0.45;
+          targetHeadX = -0.18;
+          targetScaleY = bodyHeightScale * (1 + hop * 0.05);
+          targetLight = 2.4;
+        } else if (activeReaction === 'determined') {
+          targetTorsoX = 0.16;
+          targetTorsoY = -0.26;
+          targetHeadY = 0.24;
+          targetHeadX = 0.08;
+          targetRArmX = -1.45;
+          targetLArmX = -1.05;
+          targetLLeg = -0.26;
+          targetRLeg = 0.26;
+          targetLight = 2.3;
+        } else if (activeReaction === 'laugh') {
+          const chuckle = Math.abs(Math.sin(elapsed * 16));
+          targetRootY += chuckle * 0.09;
+          targetTorsoX = -0.12 + chuckle * 0.08;
+          targetHeadX = -0.16 + chuckle * 0.06;
+          targetLArmX = -0.85;
+          targetRArmX = -0.85;
+          targetLArmZ = 0.28;
+          targetRArmZ = -0.28;
+          targetCapeX = 0.24;
+        } else if (activeReaction === 'cool') {
+          targetTorsoZ = -0.09;
+          targetTorsoY = 0.24;
+          targetHeadY = -0.22;
+          targetHeadX = 0.06 + Math.sin(rPhase * Math.PI * 2) * 0.08;
+          targetRArmX = -0.5;
+          targetLArmX = -0.95;
+          targetLight = 1.8;
+        }
+      }
+
+      // Decide active facial expression (click reaction overrides idle; state sets combat/celebrate/death faces)
+      let expr: FaceExpression = activeReaction ?? 'neutral';
+      if (!activeReaction) {
+        if (state === 'celebrate') expr = 'happy';
+        else if (state === 'shoot' || state === 'attack' || state === 'action') expr = 'determined';
+        else if (state === 'jump' || state.startsWith('death-')) expr = 'surprised';
+      }
+
+      let tLeftLid = isBlinking ? 0.98 : 0.08;
+      let tRightLid = isBlinking ? 0.98 : 0.08;
+      let tLeftBrowY = face.baseBrowY;
+      let tRightBrowY = face.baseBrowY;
+      let tLeftBrowRot = 0.07;
+      let tRightBrowRot = -0.07;
+      let tMouthOpen = 0.02;
+      let tCornerY = 0.002;
+      let tCornerRotL = 0;
+      let tCornerRotR = 0;
+      let tMouthScaleX = 1.0;
+      let tCheekOpacity = 0.22;
+      let tEyeScaleY = 1.0;
+      let tGazeX = Math.sin(elapsed * 0.65) * 0.0055;
+      let tGazeY = Math.sin(elapsed * 1.1) * 0.0025;
+
+      if (expr === 'happy') {
+        tLeftBrowY += 0.012;
+        tRightBrowY += 0.012;
+        tLeftBrowRot = 0.14;
+        tRightBrowRot = -0.14;
+        tCornerY = 0.01;
+        tCornerRotL = -0.5;
+        tCornerRotR = 0.5;
+        tMouthOpen = 0.36;
+        tMouthScaleX = 1.18;
+        tCheekOpacity = 0.52;
+        tEyeScaleY = 0.92;
+      } else if (expr === 'wink') {
+        tLeftLid = 0.96;
+        tRightLid = 0.06;
+        tLeftBrowY -= 0.006;
+        tRightBrowY += 0.018;
+        tLeftBrowRot = -0.12;
+        tRightBrowRot = -0.22;
+        tCornerY = 0.008;
+        tCornerRotL = -0.22;
+        tCornerRotR = 0.62;
+        tMouthScaleX = 1.08;
+        tCheekOpacity = 0.45;
+        tGazeX = 0.006;
+      } else if (expr === 'surprised') {
+        tLeftLid = 0.02;
+        tRightLid = 0.02;
+        tLeftBrowY += 0.024;
+        tRightBrowY += 0.024;
+        tLeftBrowRot = 0.2;
+        tRightBrowRot = -0.2;
+        tMouthOpen = 0.85;
+        tMouthScaleX = 0.72;
+        tCornerY = -0.004;
+        tEyeScaleY = 1.18;
+        tGazeX = 0;
+        tGazeY = 0.003;
+      } else if (expr === 'determined') {
+        tLeftLid = 0.22;
+        tRightLid = 0.22;
+        tLeftBrowY -= 0.012;
+        tRightBrowY -= 0.012;
+        tLeftBrowRot = -0.34;
+        tRightBrowRot = 0.34;
+        tCornerY = -0.005;
+        tCornerRotL = 0.25;
+        tCornerRotR = -0.25;
+        tMouthOpen = 0.14;
+        tMouthScaleX = 0.95;
+        tCheekOpacity = 0.18;
+      } else if (expr === 'laugh') {
+        tLeftLid = 0.85;
+        tRightLid = 0.85;
+        tLeftBrowY += 0.016;
+        tRightBrowY += 0.016;
+        tLeftBrowRot = 0.18;
+        tRightBrowRot = -0.18;
+        tCornerY = 0.012;
+        tCornerRotL = -0.6;
+        tCornerRotR = 0.6;
+        tMouthOpen = 0.95;
+        tMouthScaleX = 1.24;
+        tCheekOpacity = 0.62;
+      } else if (expr === 'cool') {
+        tLeftLid = 0.32;
+        tRightLid = 0.32;
+        tLeftBrowY += 0.004;
+        tRightBrowY += 0.016;
+        tLeftBrowRot = -0.12;
+        tRightBrowRot = -0.04;
+        tCornerY = 0.005;
+        tCornerRotL = -0.06;
+        tCornerRotR = 0.52;
+        tCheekOpacity = 0.28;
+        tGazeX = -0.004;
+      }
+
+      const blend = state.startsWith('death-') ? 22 : state === 'shoot' ? 24 : activeReaction ? 16 : 12;
       leftLeg.rotation.x = damp(leftLeg.rotation.x, targetLLeg, blend, dt);
       rightLeg.rotation.x = damp(rightLeg.rotation.x, targetRLeg, blend, dt);
       leftArm.rotation.x = damp(leftArm.rotation.x, targetLArmX, blend, dt);
@@ -1222,8 +1555,11 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
       rightArm.rotation.z = damp(rightArm.rotation.z, targetRArmZ, blend, dt);
       torsoGroup.rotation.x = damp(torsoGroup.rotation.x, targetTorsoX, blend, dt);
       torsoGroup.rotation.y = damp(torsoGroup.rotation.y, targetTorsoY, blend, dt);
+      torsoGroup.rotation.z = damp(torsoGroup.rotation.z, targetTorsoZ, blend, dt);
       head.rotation.x = damp(head.rotation.x, targetHeadX, blend, dt);
       head.rotation.y = damp(head.rotation.y, targetHeadY, blend, dt);
+      head.rotation.z = damp(head.rotation.z, targetHeadZ, blend, dt);
+      root.position.x = damp(root.position.x, targetRootX, blend, dt);
       root.position.y = damp(root.position.y, targetRootY, blend, dt);
       root.rotation.x = state === 'death-fall' ? targetRootXRot : damp(root.rotation.x, targetRootXRot, blend, dt);
       root.rotation.z = damp(root.rotation.z, targetRootZRot, blend, dt);
@@ -1233,6 +1569,29 @@ export function createHeroModel(heroId: HeroId): AnimatedRig {
         damp(root.scale.z, targetScaleZ, blend, dt)
       );
       if (capePivot) capePivot.rotation.x = damp(capePivot.rotation.x, targetCapeX, 10, dt);
+
+      // Animate facial features smoothly
+      const fBlend = isBlinking ? 36 : 16;
+      face.leftLid.scale.y = damp(face.leftLid.scale.y, tLeftLid, fBlend, dt);
+      face.rightLid.scale.y = damp(face.rightLid.scale.y, tRightLid, fBlend, dt);
+      face.leftEye.scale.y = damp(face.leftEye.scale.y, tEyeScaleY, 14, dt);
+      face.rightEye.scale.y = damp(face.rightEye.scale.y, tEyeScaleY, 14, dt);
+      face.leftIris.position.x = damp(face.leftIris.position.x, tGazeX, 12, dt);
+      face.rightIris.position.x = damp(face.rightIris.position.x, tGazeX, 12, dt);
+      face.leftIris.position.y = damp(face.leftIris.position.y, tGazeY, 12, dt);
+      face.rightIris.position.y = damp(face.rightIris.position.y, tGazeY, 12, dt);
+      face.leftBrow.position.y = damp(face.leftBrow.position.y, tLeftBrowY, 16, dt);
+      face.rightBrow.position.y = damp(face.rightBrow.position.y, tRightBrowY, 16, dt);
+      face.leftBrow.rotation.z = damp(face.leftBrow.rotation.z, tLeftBrowRot, 16, dt);
+      face.rightBrow.rotation.z = damp(face.rightBrow.rotation.z, tRightBrowRot, 16, dt);
+      face.mouthInner.scale.y = damp(face.mouthInner.scale.y, tMouthOpen, 18, dt);
+      face.mouthGroup.scale.x = damp(face.mouthGroup.scale.x, tMouthScaleX, 16, dt);
+      face.leftLipCorner.position.y = damp(face.leftLipCorner.position.y, tCornerY, 16, dt);
+      face.rightLipCorner.position.y = damp(face.rightLipCorner.position.y, tCornerY, 16, dt);
+      face.leftLipCorner.rotation.z = damp(face.leftLipCorner.rotation.z, tCornerRotL, 16, dt);
+      face.rightLipCorner.rotation.z = damp(face.rightLipCorner.rotation.z, tCornerRotR, 16, dt);
+      face.leftCheekMat.opacity = damp(face.leftCheekMat.opacity, tCheekOpacity, 10, dt);
+      face.rightCheekMat.opacity = damp(face.rightCheekMat.opacity, tCheekOpacity, 10, dt);
 
       if (floatingProp && heroId === 'kael') {
         floatingProp.rotation.y = elapsed * 2.2;
@@ -1280,7 +1639,7 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
   shadow.position.y = 0.03;
   group.add(shadow);
 
-  let animUpdate: (t: number, state: CharacterAnimState) => void = () => {};
+  let animUpdate: (t: number, state: CharacterAnimState, reactPower: number) => void = () => {};
   const extraMats: THREE.Material[] = [shieldMat, shadowMat];
 
   if (id === 'snow-golem') {
@@ -1343,9 +1702,17 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
     const rightArm = buildArm(1);
     root.add(leftArm, rightArm);
 
-    animUpdate = (t, state) => {
-      crown.rotation.y = t * 1.1;
-      if (state === 'telegraph') {
+    animUpdate = (t, state, reactPower) => {
+      crown.rotation.y = t * (1.1 + reactPower * 4.2);
+      eyeMat.emissiveIntensity = 2.0 + reactPower * 2.2;
+      if (reactPower > 0.01 && state !== 'defeat') {
+        const hop = Math.sin(reactPower * Math.PI);
+        const pound = Math.sin(t * 20) * 0.45 * reactPower;
+        root.rotation.x = -0.12 * hop;
+        root.position.y = hop * 0.48;
+        leftArm.rotation.x = -1.75 * hop + pound;
+        rightArm.rotation.x = -1.75 * hop - pound;
+      } else if (state === 'telegraph') {
         root.position.y = Math.abs(Math.sin(t * 8)) * 0.18;
         leftArm.rotation.x = -1.6;
         rightArm.rotation.x = -1.6;
@@ -1431,12 +1798,19 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
       root.add(sp);
     }
 
-    animUpdate = (t, state) => {
-      const flapSpeed = state === 'telegraph' ? 8.5 : state === 'attack' ? 11 : 4.2;
-      const flap = Math.sin(t * flapSpeed) * 0.42;
+    animUpdate = (t, state, reactPower) => {
+      const flapSpeed = reactPower > 0.01 ? 15 : state === 'telegraph' ? 8.5 : state === 'attack' ? 11 : 4.2;
+      const flapAmp = 0.42 + reactPower * 0.42;
+      const flap = Math.sin(t * flapSpeed) * flapAmp;
       leftWing.rotation.z = flap;
       rightWing.rotation.z = -flap;
-      root.position.y = (state === 'vulnerable' ? -0.45 : 0.25) + Math.sin(t * 2.2) * 0.18;
+      root.rotation.x = -Math.sin(reactPower * Math.PI) * 0.28;
+      root.position.y =
+        (state === 'vulnerable' ? -0.45 : 0.25) +
+        Math.sin(t * 2.2) * 0.18 +
+        Math.sin(reactPower * Math.PI) * 0.55;
+      crystalMat.emissiveIntensity = 0.65 + reactPower * 1.45;
+      eyeMat.emissiveIntensity = 2.2 + reactPower * 2.0;
       if (state === 'defeat') root.scale.setScalar(Math.max(0.1, root.scale.x * 0.96));
     };
   } else if (id === 'ancient-rune-guardian') {
@@ -1476,11 +1850,16 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
     cap.rotation.y = Math.PI / 4;
     root.add(cap);
 
-    animUpdate = (t, state) => {
-      ring.rotation.y = t * (state === 'telegraph' ? 2.4 : 0.7);
-      halo.rotation.z = -t * 0.9;
-      core.rotation.y = -t * 1.6;
-      root.position.y = (state === 'vulnerable' ? -0.5 : 0.1) + Math.sin(t * 2.0) * 0.16;
+    animUpdate = (t, state, reactPower) => {
+      ring.rotation.y = t * (state === 'telegraph' ? 2.4 : 0.7) + reactPower * Math.PI * 2;
+      halo.rotation.z = -t * (0.9 + reactPower * 3.8);
+      core.rotation.y = -t * (1.6 + reactPower * 4.5);
+      core.scale.setScalar(1 + Math.sin(reactPower * Math.PI) * 0.38);
+      runeMat.emissiveIntensity = 2.0 + reactPower * 2.6;
+      root.position.y =
+        (state === 'vulnerable' ? -0.5 : 0.1) +
+        Math.sin(t * 2.0) * 0.16 +
+        Math.sin(reactPower * Math.PI) * 0.42;
       if (state === 'defeat') root.scale.setScalar(Math.max(0.1, root.scale.x * 0.96));
     };
   } else {
@@ -1488,7 +1867,8 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
     const auroraMat = makeMat('#38f2d8', 0.15, 0.1, '#2dd4bf', 1.45);
     const violetMat = makeMat('#d89eff', 0.15, 0.1, '#a855f7', 1.6);
     const heartMat = makeMat('#e0faff', 0.08, 0.15, '#7dd3fc', 2.4);
-    extraMats.push(cloakMat, auroraMat, violetMat, heartMat);
+    const headMat = makeMat('#e8f6ff', 0.28, 0.12);
+    extraMats.push(cloakMat, auroraMat, violetMat, heartMat, headMat);
 
     const robe = new THREE.Mesh(new THREE.ConeGeometry(0.95, 2.55, 16, 1, true), cloakMat);
     robe.position.y = 1.62;
@@ -1499,7 +1879,7 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
     heart.position.set(0, 1.98, 0.25);
     root.add(heart);
 
-    const head = new THREE.Mesh(new THREE.SphereGeometry(0.42, 16, 14), makeMat('#e8f6ff', 0.28, 0.12));
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.42, 16, 14), headMat);
     head.position.y = 2.95;
     root.add(head);
 
@@ -1529,21 +1909,41 @@ export function createGuardianModel(id: GuardianId): AnimatedRig {
       root.add(ribbon);
     }
 
-    animUpdate = (t, state) => {
-      orbiter.rotation.y = t * (state === 'telegraph' ? 2.6 : 1.15);
-      halo.rotation.z = t * 0.4;
-      heart.rotation.y = t * 2.0;
-      heart.scale.setScalar(1 + Math.sin(t * 3.8) * 0.12);
-      root.position.y = (state === 'vulnerable' ? -0.35 : 0.25) + Math.sin(t * 2.1) * 0.2;
+    animUpdate = (t, state, reactPower) => {
+      orbiter.rotation.y = t * (state === 'telegraph' ? 2.6 : 1.15) + reactPower * Math.PI * 2.5;
+      orbiter.scale.setScalar(1 + Math.sin(reactPower * Math.PI) * 0.28);
+      halo.rotation.z = t * (0.4 + reactPower * 2.8);
+      heart.rotation.y = t * (2.0 + reactPower * 4.5);
+      heart.scale.setScalar(1 + Math.sin(t * 3.8) * 0.12 + Math.sin(reactPower * Math.PI) * 0.36);
+      heartMat.emissiveIntensity = 2.4 + reactPower * 2.2;
+      root.position.y =
+        (state === 'vulnerable' ? -0.35 : 0.25) +
+        Math.sin(t * 2.1) * 0.2 +
+        Math.sin(reactPower * Math.PI) * 0.42;
       if (state === 'defeat') root.scale.setScalar(Math.max(0.1, root.scale.x * 0.96));
     };
   }
 
+  const guardianReactions: FaceExpression[] = ['determined', 'surprised', 'cool', 'happy'];
+  let reactionIdx = 0;
+  let reactionTimer = 0;
+  let prevElapsed = 0;
+
   return {
     group,
+    triggerReaction: () => {
+      reactionTimer = 1.05;
+      const expr = guardianReactions[reactionIdx % guardianReactions.length];
+      reactionIdx += 1;
+      return expr;
+    },
     update: (elapsed: number, state: CharacterAnimState) => {
+      const dt = Math.min(0.08, Math.max(0.008, elapsed - prevElapsed || 0.016));
+      prevElapsed = elapsed;
+      if (reactionTimer > 0) reactionTimer = Math.max(0, reactionTimer - dt);
+      const reactPower = reactionTimer / 1.05;
       shieldSphere.rotation.y = elapsed * 0.55;
-      animUpdate(elapsed, state);
+      animUpdate(elapsed, state, reactPower);
     },
     setShieldVisible: (visible: boolean) => {
       shieldSphere.visible = visible;

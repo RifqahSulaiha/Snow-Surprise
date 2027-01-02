@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import {
   Copy,
   Check,
+  Eye,
+  EyeOff,
+  Lock,
   LogOut,
   MessageSquare,
   Mic,
@@ -46,6 +49,7 @@ interface OpenRoomListing {
   memberCount: number;
   maxMembers: number;
   status: string;
+  hasPassword?: boolean;
 }
 
 interface RoomPanelProps {
@@ -56,21 +60,24 @@ interface RoomPanelProps {
   room: RoomSnapshot | null;
   selfId: string | null;
   playerName: string;
-  onPlayerNameChange: (name: string) => void;
+  onPlayerNameChange?: (name: string) => void;
   selectedHero: HeroId;
   onHeroChange: (hero: HeroId) => void;
   defaultLevelId: number;
   error: string | null;
+  passwordChallenge?: { roomName: string; roomCode?: string; error: string } | null;
+  onClearPasswordChallenge?: () => void;
   pendingAction?: 'create' | 'join' | null;
   onCreateRoom: (params: {
     name: string;
     roomName: string;
+    password?: string;
     heroId: HeroId;
     maxMembers: number;
     levelId: number;
     roomCode?: string;
   }) => void;
-  onJoinRoom: (roomCode: string) => void;
+  onJoinRoom: (params: { roomName?: string; roomCode?: string; password?: string }) => void;
   onLeaveRoom: () => void;
   onStartRoom: (levelId: number) => void;
   onSetRoomLevel: (levelId: number) => void;
@@ -83,6 +90,8 @@ interface RoomPanelProps {
   onToggleMic: () => void;
   onDisableMic: () => void;
   onRetryConnection?: () => void;
+  initialJoinCode?: string;
+  onToggleReady?: (ready: boolean) => void;
 }
 
 export function RoomPanel({
@@ -93,11 +102,12 @@ export function RoomPanel({
   room,
   selfId,
   playerName,
-  onPlayerNameChange,
   selectedHero,
   onHeroChange,
   defaultLevelId,
   error,
+  passwordChallenge = null,
+  onClearPasswordChallenge,
   pendingAction = null,
   onCreateRoom,
   onJoinRoom,
@@ -113,12 +123,19 @@ export function RoomPanel({
   onToggleMic,
   onDisableMic,
   onRetryConnection,
+  initialJoinCode,
+  onToggleReady,
 }: RoomPanelProps) {
   const [maxMembers, setMaxMembers] = useState(2);
   const [roomName, setRoomName] = useState('');
+  const [roomPassword, setRoomPassword] = useState('');
+  const [showCreatePassword, setShowCreatePassword] = useState(false);
   const [roomNameError, setRoomNameError] = useState<string | null>(null);
   const [viewStep, setViewStep] = useState<'lobby' | 'create'>('lobby');
-  const [joinCode, setJoinCode] = useState('');
+  const [joinRoomName, setJoinRoomName] = useState('');
+  const [joinPassword, setJoinPassword] = useState('');
+  const [showJoinPassword, setShowJoinPassword] = useState(false);
+  const [passwordPromptRoom, setPasswordPromptRoom] = useState<OpenRoomListing | null>(null);
   const [openRooms, setOpenRooms] = useState<OpenRoomListing[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [roomChatOpen, setRoomChatOpen] = useState(false);
@@ -127,6 +144,14 @@ export function RoomPanel({
   const [roomsFetchError, setRoomsFetchError] = useState<string | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   void defaultLevelId;
+  void onToggleReady;
+
+  useEffect(() => {
+    if (initialJoinCode) {
+      setJoinRoomName(initialJoinCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8));
+      setViewStep('lobby');
+    }
+  }, [initialJoinCode]);
 
   const formatTime = (ts: number) => {
     try {
@@ -179,8 +204,31 @@ export function RoomPanel({
     if (!room) {
       setRoomChatOpen(false);
       setLastSeenChatCount(0);
+    } else {
+      setViewStep('lobby');
+      setRoomChatOpen(true);
+      setLastSeenChatCount(chat.length);
+      setPasswordPromptRoom(null);
+      setJoinPassword('');
+      setRoomPassword('');
     }
   }, [room?.code]);
+
+  useEffect(() => {
+    if (!passwordChallenge) return;
+    setJoinRoomName(passwordChallenge.roomName);
+    setPasswordPromptRoom({
+      code: passwordChallenge.roomCode || '',
+      name: passwordChallenge.roomName,
+      hostName: '',
+      levelId: 1,
+      memberCount: 0,
+      maxMembers: 0,
+      status: 'waiting',
+      hasPassword: true,
+    });
+    setJoinPassword('');
+  }, [passwordChallenge]);
 
   useEffect(() => {
     if (roomChatOpen) {
@@ -197,7 +245,7 @@ export function RoomPanel({
 
   const handleCopyCode = () => {
     if (!room) return;
-    navigator.clipboard?.writeText(room.code).catch(() => {});
+    navigator.clipboard?.writeText(room.name || room.code).catch(() => {});
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1600);
   };
@@ -231,13 +279,15 @@ export function RoomPanel({
                         ? `Playing Level ${room.levelId}`
                         : 'Game starts automatically when room fills'
                     }`
-                  : connectionStatus === 'connected'
-                    ? 'Connected · Create or join a live room with chat & voice'
-                    : connectionStatus === 'reconnecting'
-                      ? 'Reconnecting to Apinator realtime...'
-                      : connectionStatus === 'connecting'
-                        ? 'Connecting to Apinator realtime...'
-                        : 'Disconnected from Apinator realtime'}
+                  : viewStep === 'create'
+                    ? `Up to ${maxMembers} players · Leave password blank so anyone can join`
+                    : connectionStatus === 'connected'
+                      ? 'Connected · Create or join a live room'
+                      : connectionStatus === 'reconnecting'
+                        ? 'Reconnecting to Apinator realtime...'
+                        : connectionStatus === 'connecting'
+                          ? 'Connecting to Apinator realtime...'
+                          : 'Disconnected from Apinator realtime'}
               </p>
             </div>
           </div>
@@ -316,6 +366,7 @@ export function RoomPanel({
                 onCreateRoom({
                   name: sanitizeText(playerName, 20) || 'Explorer',
                   roomName: cleaned,
+                  password: roomPassword.trim() || undefined,
                   heroId: selectedHero,
                   maxMembers,
                   levelId: 1,
@@ -337,6 +388,37 @@ export function RoomPanel({
                   placeholder="e.g. Snow Adventure"
                   className="mt-1.5 w-full rounded-xl border border-slate-400/30 bg-[#0b152c] px-3.5 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
                 />
+              </label>
+
+              <label className="text-xs font-medium text-slate-200">
+                <div className="flex items-center justify-between">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5 text-cyan-300" />
+                    Password (Optional)
+                  </span>
+                  <span className="text-[10px] font-normal text-slate-400">
+                    {roomPassword.trim() ? 'Password required to join' : 'Open to anyone'}
+                  </span>
+                </div>
+                <div className="relative mt-1.5">
+                  <input
+                    type={showCreatePassword ? 'text' : 'password'}
+                    maxLength={64}
+                    autoComplete="new-password"
+                    value={roomPassword}
+                    onChange={(e) => setRoomPassword(e.target.value.replace(/[\u0000-\u001F\u007F]/g, ''))}
+                    placeholder="Leave blank so anyone can join"
+                    className="w-full rounded-xl border border-slate-400/30 bg-[#0b152c] py-2.5 pl-3.5 pr-10 text-sm text-white outline-none focus:border-cyan-400"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCreatePassword((s) => !s)}
+                    aria-label={showCreatePassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  >
+                    {showCreatePassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                  </button>
+                </div>
               </label>
 
               {(roomNameError || error) && (
@@ -374,17 +456,16 @@ export function RoomPanel({
                 Create a Room
               </h3>
 
-              <label className="text-xs text-slate-300">
-                Your Name
-                <input
-                  type="text"
-                  maxLength={20}
-                  value={playerName}
-                  onChange={(e) => onPlayerNameChange(e.target.value.replace(/[<>]/g, ''))}
-                  placeholder="Explorer"
-                  className="mt-1 w-full rounded-lg border border-slate-400/25 bg-[#0b152c] px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
-                />
-              </label>
+              <div className="text-xs text-slate-300">
+                <span className="text-slate-400">Your Name</span>
+                <div className="mt-1 flex items-center justify-between rounded-lg border border-cyan-300/25 bg-[#0b152c] px-3 py-2 text-xs font-medium text-white">
+                  <span>{playerName}</span>
+                  <span className="inline-flex items-center gap-1 text-[10px] font-normal text-cyan-200/75">
+                    <Lock className="h-3 w-3" />
+                    Static
+                  </span>
+                </div>
+              </div>
 
               <div>
                 <div className="flex items-baseline justify-between">
@@ -475,24 +556,115 @@ export function RoomPanel({
                 </button>
               </div>
 
-              <div className="flex gap-2">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const cleaned = sanitizeRoomName(joinRoomName).replace(/\s+/g, ' ').trim();
+                  if (cleaned.length < 2) return;
+                  const match = openRooms.find(
+                    (r) => r.name.toLowerCase() === cleaned.toLowerCase()
+                  );
+                  if (match?.hasPassword) {
+                    setPasswordPromptRoom(match);
+                    setJoinPassword('');
+                    onClearPasswordChallenge?.();
+                    return;
+                  }
+                  onClearPasswordChallenge?.();
+                  onJoinRoom({
+                    roomName: cleaned,
+                    roomCode: match?.code,
+                  });
+                }}
+                className="flex gap-2"
+              >
                 <input
                   type="text"
-                  maxLength={8}
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
-                  placeholder="ENTER CODE"
-                  className="flex-1 rounded-lg border border-slate-400/25 bg-[#0b152c] px-3 py-2 text-xs uppercase tracking-widest text-white outline-none focus:border-violet-400"
+                  maxLength={32}
+                  value={joinRoomName}
+                  onChange={(e) => {
+                    setJoinRoomName(sanitizeRoomName(e.target.value));
+                    setPasswordPromptRoom(null);
+                    setJoinPassword('');
+                    onClearPasswordChallenge?.();
+                  }}
+                  placeholder="Enter Room Name"
+                  className="flex-1 rounded-lg border border-slate-400/25 bg-[#0b152c] px-3 py-2 text-xs text-white outline-none focus:border-violet-400"
                 />
                 <button
-                  type="button"
-                  disabled={joinCode.length < 4 || pendingAction !== null}
-                  onClick={() => onJoinRoom(joinCode)}
+                  type="submit"
+                  disabled={joinRoomName.trim().length < 2 || pendingAction !== null}
                   className="rounded-lg bg-violet-400 px-4 py-2 text-xs font-semibold text-slate-950 hover:bg-violet-300 disabled:opacity-40"
                 >
                   {pendingAction === 'join' ? 'Joining...' : 'Join'}
                 </button>
-              </div>
+              </form>
+
+              {passwordPromptRoom && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!joinPassword.trim()) return;
+                    onJoinRoom({
+                      roomName: passwordPromptRoom.name,
+                      roomCode: passwordPromptRoom.code || undefined,
+                      password: joinPassword.trim(),
+                    });
+                  }}
+                  className="flex flex-col gap-2 rounded-xl border border-amber-400/45 bg-amber-950/35 p-3"
+                >
+                  <div className="flex items-center justify-between text-xs text-amber-100">
+                    <span className="inline-flex items-center gap-1.5 font-semibold">
+                      <Lock className="h-3.5 w-3.5 text-amber-300" />
+                      Password required for &ldquo;{passwordPromptRoom.name}&rdquo;
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPasswordPromptRoom(null);
+                        setJoinPassword('');
+                        onClearPasswordChallenge?.();
+                      }}
+                      className="text-[11px] text-slate-300 hover:text-white"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  <div className="flex gap-2">
+                    <div className="relative flex-1">
+                      <input
+                        type={showJoinPassword ? 'text' : 'password'}
+                        autoFocus
+                        maxLength={64}
+                        autoComplete="off"
+                        value={joinPassword}
+                        onChange={(e) => setJoinPassword(e.target.value.replace(/[\u0000-\u001F\u007F]/g, ''))}
+                        placeholder="Enter room password"
+                        className="w-full rounded-lg border border-amber-300/35 bg-[#0b152c] py-1.5 pl-3 pr-9 text-xs text-white outline-none focus:border-amber-300"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowJoinPassword((s) => !s)}
+                        aria-label={showJoinPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                      >
+                        {showJoinPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!joinPassword.trim() || pendingAction !== null}
+                      className="rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-amber-300 disabled:opacity-40"
+                    >
+                      {pendingAction === 'join' ? 'Checking...' : 'Join Room'}
+                    </button>
+                  </div>
+                  {passwordChallenge?.error &&
+                    passwordChallenge.roomName.toLowerCase() === passwordPromptRoom.name.toLowerCase() && (
+                      <p className="text-[11px] text-rose-300">{passwordChallenge.error}</p>
+                    )}
+                </form>
+              )}
 
               {(error || roomsFetchError) && (
                 <div className="rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 text-xs text-rose-200">
@@ -512,21 +684,40 @@ export function RoomPanel({
                       key={r.code}
                       type="button"
                       disabled={pendingAction !== null}
-                      onClick={() => onJoinRoom(r.code)}
+                      onClick={() => {
+                        onClearPasswordChallenge?.();
+                        if (r.hasPassword) {
+                          setJoinRoomName(r.name);
+                          setPasswordPromptRoom(r);
+                          setJoinPassword('');
+                          return;
+                        }
+                        setPasswordPromptRoom(null);
+                        onJoinRoom({ roomName: r.name, roomCode: r.code });
+                      }}
                       className="flex w-full items-center justify-between rounded-lg border border-slate-500/25 bg-[#0b152c] px-3 py-2.5 text-left transition-colors hover:border-cyan-400/50 disabled:opacity-50"
                     >
-                      <div>
-                        <div className="text-xs font-semibold text-white">
-                          {r.name || r.code}{' '}
-                          <span className="font-mono font-normal text-cyan-300">({r.code})</span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold text-white">
+                          <span className="truncate">{r.name}</span>
+                          {r.hasPassword ? (
+                            <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                              <Lock className="h-2.5 w-2.5" />
+                              Locked
+                            </span>
+                          ) : (
+                            <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                              Open
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-400">
                           Host: {r.hostName} · Lv {r.levelId} ·{' '}
                           {r.status === 'playing' ? 'In Game' : 'Waiting'}
                         </div>
                       </div>
-                      <span className="text-xs font-medium text-cyan-300 tabular-nums">
-                        {r.memberCount}/{r.maxMembers} Join
+                      <span className="shrink-0 text-xs font-medium text-cyan-300 tabular-nums">
+                        {r.memberCount}/{r.maxMembers} {r.hasPassword ? 'Unlock' : 'Join'}
                       </span>
                     </button>
                   ))
@@ -546,11 +737,21 @@ export function RoomPanel({
               )}
               <div className="flex items-center justify-between rounded-xl border border-cyan-400/30 bg-[#061126] px-3.5 py-2.5">
                 <div className="min-w-0">
-                  <div className="truncate text-xs font-semibold text-white">
-                    {room.name || 'Snow Room'}
+                  <div className="flex items-center gap-1.5 truncate text-xs font-semibold text-white">
+                    <span className="truncate">{room.name || 'Snow Room'}</span>
+                    {room.hasPassword ? (
+                      <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                        <Lock className="h-2.5 w-2.5" />
+                        Locked
+                      </span>
+                    ) : (
+                      <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                        Open
+                      </span>
+                    )}
                   </div>
-                  <div className="font-display text-base tracking-widest text-cyan-300">
-                    ID: {room.code}
+                  <div className="font-display text-sm tracking-wider text-cyan-300">
+                    {room.hasPassword ? 'Password Required' : 'Anyone Can Join'}
                   </div>
                 </div>
                 <button

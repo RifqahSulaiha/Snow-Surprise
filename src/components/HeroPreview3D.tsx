@@ -1,16 +1,41 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { createHeroModel } from '../diorama/characterModels';
+import { FaceExpression, createHeroModel } from '../diorama/characterModels';
 import { HeroId } from '../game/characters';
 
 interface HeroPreview3DProps {
   heroId: HeroId;
 }
 
+const EXPRESSION_LABELS: Record<FaceExpression, string> = {
+  neutral: 'Ready',
+  happy: 'Happy',
+  wink: 'Wink',
+  surprised: 'Surprised',
+  determined: 'Focused',
+  laugh: 'Laugh',
+  cool: 'Cool',
+};
+
 export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const rigRef = useRef<ReturnType<typeof createHeroModel> | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
+  const userYawRef = useRef(0);
+  const dragRef = useRef<{ x: number; y: number; startX: number; startY: number; dragging: boolean } | null>(null);
+  const lastClickYawResetRef = useRef(0);
+  const [expressionLabel, setExpressionLabel] = useState<string | null>(null);
+  const badgeTimerRef = useRef<number | null>(null);
+
+  const triggerHeroReaction = () => {
+    const expr = rigRef.current?.triggerReaction?.();
+    if (!expr) return;
+    lastClickYawResetRef.current = performance.now();
+    userYawRef.current = 0;
+    setExpressionLabel(EXPRESSION_LABELS[expr]);
+    if (badgeTimerRef.current !== null) window.clearTimeout(badgeTimerRef.current);
+    badgeTimerRef.current = window.setTimeout(() => setExpressionLabel(null), 1350);
+  };
 
   useEffect(() => {
     const container = containerRef.current;
@@ -21,7 +46,7 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
     renderer.setSize(container.clientWidth || 220, container.clientHeight || 200);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
+    renderer.toneMappingExposure = 1.18;
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -33,13 +58,13 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
       0.1,
       40
     );
-    camera.position.set(0, 1.8, 4.9);
-    camera.lookAt(0, 1.15, 0);
+    camera.position.set(0, 1.66, 4.1);
+    camera.lookAt(0, 1.24, 0);
 
-    const hemi = new THREE.HemisphereLight('#a5d8ff', '#2a2234', 1.25);
+    const hemi = new THREE.HemisphereLight('#a5d8ff', '#2a2234', 1.32);
     scene.add(hemi);
-    const key = new THREE.DirectionalLight('#f0f9ff', 1.75);
-    key.position.set(3.5, 5.5, 4.5);
+    const key = new THREE.DirectionalLight('#f8fcff', 1.85);
+    key.position.set(3.2, 5.2, 4.8);
     scene.add(key);
     const rim = new THREE.DirectionalLight('#67e8f9', 0.95);
     rim.position.set(-4, 3, -3.5);
@@ -85,7 +110,11 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
         const elapsed = clock.elapsedTime;
         const rig = rigRef.current;
         if (rig) {
-          rig.group.rotation.y = Math.sin(elapsed * 0.55) * 0.65 + elapsed * 0.32;
+          const recentlyClicked = performance.now() - lastClickYawResetRef.current < 1500;
+          const targetYaw = recentlyClicked
+            ? Math.sin(elapsed * 2.1) * 0.14
+            : userYawRef.current + Math.sin(elapsed * 0.6) * 0.42;
+          rig.group.rotation.y = THREE.MathUtils.lerp(rig.group.rotation.y, targetYaw, 0.1);
           rig.update(elapsed, 'idle', 1);
         }
         renderer.render(scene, camera);
@@ -97,6 +126,7 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
     return () => {
       disposed = true;
       cancelAnimationFrame(frameId);
+      if (badgeTimerRef.current !== null) window.clearTimeout(badgeTimerRef.current);
       ro.disconnect();
       if (rigRef.current) {
         rigRef.current.dispose();
@@ -125,16 +155,51 @@ export function HeroPreview3D({ heroId }: HeroPreview3DProps) {
     }
     const nextRig = createHeroModel(heroId);
     nextRig.group.position.set(0, 0.07, 0);
-    nextRig.group.scale.setScalar(1.06);
+    nextRig.group.scale.setScalar(1.08);
     scene.add(nextRig.group);
     rigRef.current = nextRig;
+    userYawRef.current = 0;
   }, [heroId]);
 
   return (
     <div
       ref={containerRef}
-      className="h-44 w-full overflow-hidden rounded-xl border border-cyan-400/20 bg-[radial-gradient(circle_at_50%_38%,#152b54_0%,#060d1e_78%)]"
-      aria-label="3D Hero Preview"
-    />
+      role="button"
+      tabIndex={0}
+      onPointerDown={(e) => {
+        dragRef.current = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, dragging: true };
+      }}
+      onPointerMove={(e) => {
+        const d = dragRef.current;
+        if (!d?.dragging) return;
+        const dx = e.clientX - d.x;
+        d.x = e.clientX;
+        d.y = e.clientY;
+        userYawRef.current += dx * 0.014;
+      }}
+      onPointerUp={(e) => {
+        const d = dragRef.current;
+        dragRef.current = null;
+        if (!d) return;
+        if (Math.hypot(e.clientX - d.startX, e.clientY - d.startY) < 8) {
+          triggerHeroReaction();
+        }
+      }}
+      onPointerCancel={() => {
+        dragRef.current = null;
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          triggerHeroReaction();
+        }
+      }}
+      className="relative h-44 w-full cursor-pointer overflow-hidden rounded-xl border border-cyan-400/20 bg-[radial-gradient(circle_at_50%_38%,#152b54_0%,#060d1e_78%)] select-none"
+      aria-label="3D Hero Preview — click to animate and change expression"
+    >
+      <div className="pointer-events-none absolute bottom-1.5 right-2 rounded bg-[#050b18]/75 px-2 py-0.5 text-[10px] font-medium text-cyan-200/90">
+        {expressionLabel ?? 'Click to react'}
+      </div>
+    </div>
   );
 }

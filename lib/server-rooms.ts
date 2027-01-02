@@ -19,6 +19,7 @@ export interface RoomMemberRecord {
   name: string;
   heroId: HeroId;
   isHost: boolean;
+  ready?: boolean;
   joinedAt: number;
   lastSeenAt: number;
 }
@@ -44,6 +45,8 @@ export interface RoomRecord {
   levelStartedAt: number;
   status: 'waiting' | 'playing';
   runNonce: number;
+  passwordHash?: string;
+  passwordSalt?: string;
   members: RoomMemberRecord[];
   chat: ChatMessageRecord[];
   createdAt: number;
@@ -60,11 +63,13 @@ export interface PublicRoomSnapshot {
   maxUnlockedLevel: number;
   status: 'waiting' | 'playing';
   runNonce: number;
+  hasPassword: boolean;
   members: Array<{
     id: string;
     name: string;
     heroId: HeroId;
     isHost: boolean;
+    ready: boolean;
     speaking: boolean;
     state: null;
   }>;
@@ -256,6 +261,50 @@ export function cleanRoomName(value: unknown): string {
     .slice(0, 32);
 }
 
+export interface PlayerNameRecord {
+  name: string;
+  nameLower: string;
+  deviceId: string;
+  createdAt: number;
+}
+
+export function cleanPlayerName(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value
+    .replace(/[\u0000-\u001F\u007F<>]/g, '')
+    .replace(/[^a-zA-Z0-9 _'-]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 20);
+}
+
+export function cleanDeviceId(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+}
+
+export function cleanRoomPassword(value: unknown): string {
+  if (typeof value !== 'string') return '';
+  return value.replace(/[\u0000-\u001F\u007F]/g, '').trim().slice(0, 64);
+}
+
+function hashRoomPassword(password: string): { hash: string; salt: string } {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const hash = crypto.scryptSync(password, salt, 32).toString('hex');
+  return { hash, salt };
+}
+
+function verifyRoomPassword(password: string, salt: string, expectedHash: string): boolean {
+  try {
+    const actualBuf = crypto.scryptSync(password, salt, 32);
+    const expectedBuf = Buffer.from(expectedHash, 'hex');
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  } catch {
+    return false;
+  }
+}
+
 export function safeHero(value: unknown): HeroId {
   if (typeof value === 'string' && VALID_HEROES.has(value as HeroId)) {
     return value as HeroId;
@@ -297,11 +346,13 @@ export function serializeRoom(room: RoomRecord): PublicRoomSnapshot {
     maxUnlockedLevel: room.maxUnlockedLevel,
     status: room.status,
     runNonce: room.runNonce,
+    hasPassword: Boolean(room.passwordHash && room.passwordSalt),
     members: room.members.map((m) => ({
       id: m.id,
       name: m.name,
       heroId: m.heroId,
       isHost: m.isHost,
+      ready: Boolean(m.ready ?? m.isHost),
       speaking: false,
       state: null,
     })),
@@ -325,7 +376,9 @@ const isVercelProduction = () =>
 const globalStore = globalThis as typeof globalThis & {
   __snowSurpriseMongoClientPromise?: Promise<MongoClient>;
   __snowSurpriseMemoryRooms?: Map<string, RoomRecord>;
+  __snowSurpriseMemoryNames?: Map<string, PlayerNameRecord>;
   __snowSurpriseMongoIndexesReady?: boolean;
+  __snowSurpriseMongoNamesIndexesReady?: boolean;
   __snowSurpriseMongoRetryAfter?: number;
 };
 
@@ -338,6 +391,13 @@ function getMemoryRooms(): Map<string, RoomRecord> {
     if (r.expiresAt.getTime() < now) globalStore.__snowSurpriseMemoryRooms?.delete(k);
   });
   return globalStore.__snowSurpriseMemoryRooms;
+}
+
+function getMemoryPlayerNames(): Map<string, PlayerNameRecord> {
+  if (!globalStore.__snowSurpriseMemoryNames) {
+    globalStore.__snowSurpriseMemoryNames = new Map<string, PlayerNameRecord>();
+  }
+  return globalStore.__snowSurpriseMemoryNames;
 }
 
 async function getRoomsCollection(): Promise<Collection<RoomRecord> | null> {
@@ -399,6 +459,7 @@ export async function listOpenRooms(): Promise<
     memberCount: number;
     maxMembers: number;
     status: string;
+    hasPassword: boolean;
   }>
 > {
   const col = await getRoomsCollection();
@@ -430,6 +491,7 @@ export async function listOpenRooms(): Promise<
         memberCount: r.members.length,
         maxMembers: r.maxMembers,
         status: r.status,
+        hasPassword: Boolean(r.passwordHash && r.passwordSalt),
       };
     });
 }
@@ -461,7 +523,10 @@ async function saveRoomIfUnchanged(room: RoomRecord): Promise<boolean> {
   room.updatedAt = Date.now();
   room.expiresAt = new Date(Date.now() + ROOM_TTL_MS);
   const col = await getRoomsCollection();
-  if (!col) return true;
+  if (!col) {
+    getMemoryRooms().set(room.code, room);
+    return true;
+  }
   const res = await col.replaceOne({ code: room.code, updatedAt: readAt }, room);
   return res.matchedCount === 1;
 }
@@ -600,9 +665,11 @@ export async function handleCreateRoom(body: Record<string, unknown>): Promise<A
   const maxMembers = clampInt(body.maxMembers, 2, MAX_ROOM_MEMBERS, 2);
   const heroId = safeHero(body.heroId);
   const playerId = generatePlayerId();
+  const rawPassword = cleanRoomPassword(body.password);
+  const pw = rawPassword.length > 0 ? hashRoomPassword(rawPassword) : null;
   const now = Date.now();
   const sysMsg = makeSystemMessage(
-    `${name} created "${roomName}" (${code}, ${maxMembers} players). Starts at Level 1.`
+    `${name} created "${roomName}" (${maxMembers} players${pw ? ' · Password Protected' : ' · Open'}). Starts at Level 1.`
   );
 
   const room: RoomRecord = {
@@ -616,12 +683,14 @@ export async function handleCreateRoom(body: Record<string, unknown>): Promise<A
     levelStartedAt: 0,
     status: 'waiting',
     runNonce: 1,
+    ...(pw ? { passwordHash: pw.hash, passwordSalt: pw.salt } : {}),
     members: [
       {
         id: playerId,
         name,
         heroId,
         isHost: true,
+        ready: true,
         joinedAt: now,
         lastSeenAt: now,
       },
@@ -647,72 +716,110 @@ export async function handleCreateRoom(body: Record<string, unknown>): Promise<A
 }
 
 export async function handleJoinRoom(body: Record<string, unknown>): Promise<ApiResult> {
-  const code = cleanRoomCode(body.roomCode);
-  if (code.length < 4) {
-    return { status: 400, body: { error: 'Enter a valid room code (4-8 characters).' } };
-  }
-  const room = await getRoomByCode(code);
-  if (!room) {
-    return { status: 404, body: { error: `Room "${code}" not found.` } };
-  }
-  dropStaleMembers(room);
-  if (room.members.length === 0) {
-    await deleteRoom(code);
-    return { status: 404, body: { error: `Room "${code}" not found.` } };
-  }
-  if (room.members.length >= room.maxMembers) {
-    return { status: 409, body: { error: `Room "${code}" is full (${room.maxMembers}/${room.maxMembers}).` } };
+  const codeInput = cleanRoomCode(body.roomCode);
+  const nameInput = cleanRoomName(body.roomName);
+
+  if (nameInput.length < 2 && codeInput.length < 4) {
+    return { status: 400, body: { error: 'Enter a room name or select an open room.' } };
   }
 
   const name = cleanString(body.name, 20, 'Explorer') || 'Explorer';
   const heroId = safeHero(body.heroId);
-  const playerId = generatePlayerId();
-  const now = Date.now();
+  const suppliedPassword = cleanRoomPassword(body.password);
 
-  room.members.push({
-    id: playerId,
-    name,
-    heroId,
-    isHost: false,
-    joinedAt: now,
-    lastSeenAt: now,
-  });
+  // Retry on concurrent updates so maxMembers is strictly enforced even when two players join together.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    let room: RoomRecord | null = null;
+    if (nameInput.length >= 2) {
+      room = await findRoomByNameLower(nameInput.toLowerCase());
+    }
+    if (!room && codeInput.length >= 4) {
+      room = await getRoomByCode(codeInput);
+    }
+    if (!room) {
+      const label = nameInput || codeInput;
+      return { status: 404, body: { error: `Room "${label}" not found.` } };
+    }
 
-  const joinMsg = makeSystemMessage(`${name} joined as ${heroId.toUpperCase()}.`);
-  appendChat(room, joinMsg);
+    const code = room.code;
+    dropStaleMembers(room);
+    if (room.members.length === 0) {
+      await deleteRoom(code);
+      return { status: 404, body: { error: `Room "${room.name}" not found.` } };
+    }
+    if (room.members.length >= room.maxMembers) {
+      return { status: 409, body: { error: `Room "${room.name}" is full (${room.maxMembers}/${room.maxMembers}).` } };
+    }
+    const nameLower = name.toLowerCase();
+    if (room.members.some((m) => m.name.toLowerCase() === nameLower)) {
+      return { status: 409, body: { error: `A player named "${name}" is already in "${room.name}".` } };
+    }
 
-  let autoStarted = false;
-  if (room.status === 'waiting' && room.members.length >= room.maxMembers) {
-    room.status = 'playing';
-    room.levelStartedAt = now;
-    room.runNonce += 1;
-    appendChat(room, makeSystemMessage(`Room is full — starting Level ${room.levelId}!`));
-    autoStarted = true;
-  }
+    if (room.passwordHash && room.passwordSalt) {
+      if (!suppliedPassword) {
+        return {
+          status: 401,
+          body: {
+            error: `Enter the password to join "${room.name}".`,
+            passwordRequired: true,
+            roomName: room.name,
+            roomCode: room.code,
+          },
+        };
+      }
+      if (!verifyRoomPassword(suppliedPassword, room.passwordSalt, room.passwordHash)) {
+        return {
+          status: 403,
+          body: {
+            error: 'Incorrect room password. Please try again.',
+            passwordRequired: true,
+            roomName: room.name,
+            roomCode: room.code,
+          },
+        };
+      }
+    }
 
-  await saveRoom(room);
-  const serialized = serializeRoom(room);
-  await triggerRoomEvent(code, 'room:updated', { room: serialized, joinedId: playerId });
-  await triggerRoomEvent(code, 'chat:message', { message: joinMsg });
-  if (autoStarted) {
-    await triggerRoomEvent(code, 'room:started', {
-      room: serialized,
-      levelId: room.levelId,
-      runNonce: room.runNonce,
+    const playerId = generatePlayerId();
+    const now = Date.now();
+    room.members.push({
+      id: playerId,
+      name,
+      heroId,
+      isHost: false,
+      ready: false,
+      joinedAt: now,
+      lastSeenAt: now,
     });
+
+    const joinMsg = makeSystemMessage(`${name} joined as ${heroId.toUpperCase()}.`);
+    appendChat(room, joinMsg);
+
+    if (room.status === 'waiting' && room.members.length >= room.maxMembers) {
+      appendChat(room, makeSystemMessage('Room is full — ready up and let the host start!'));
+    }
+
+    const saved = await saveRoomIfUnchanged(room);
+    if (!saved) continue;
+
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(code, 'room:updated', { room: serialized, joinedId: playerId });
+    await triggerRoomEvent(code, 'chat:message', { message: joinMsg });
+
+    const sessionToken = signSessionToken(playerId, code);
+    return {
+      status: 200,
+      body: {
+        playerId,
+        sessionToken,
+        room: serialized,
+        chat: room.chat,
+        channelName: roomChannelName(code),
+      },
+    };
   }
 
-  const sessionToken = signSessionToken(playerId, code);
-  return {
-    status: 200,
-    body: {
-      playerId,
-      sessionToken,
-      room: serialized,
-      chat: room.chat,
-      channelName: roomChannelName(code),
-    },
-  };
+  return { status: 409, body: { error: 'Room updated by another player. Please try joining again.' } };
 }
 
 export async function handleAuthenticatedRoomAction(
@@ -771,6 +878,23 @@ export async function handleAuthenticatedRoomAction(
     await saveRoom(room);
     const serialized = serializeRoom(room);
     await triggerRoomEvent(room.code, 'room:updated', { room: serialized });
+    return { status: 200, body: { room: serialized } };
+  }
+
+  if (action === 'ready') {
+    member.ready = Boolean(body.ready);
+    const allReady = room.members.length >= 2 && room.members.every((m) => Boolean(m.ready ?? m.isHost));
+    let readyNotice: ChatMessageRecord | null = null;
+    if (allReady && room.status === 'waiting') {
+      readyNotice = makeSystemMessage('Everyone is ready! Host can start now.');
+      appendChat(room, readyNotice);
+    }
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', { room: serialized });
+    if (readyNotice) {
+      await triggerRoomEvent(room.code, 'chat:message', { message: readyNotice });
+    }
     return { status: 200, body: { room: serialized } };
   }
 
@@ -917,4 +1041,92 @@ export async function handleApinatorAuth(
 
   const authResponse = authenticateChannel(secret, key, socketId, channelName, channelData);
   return { status: 200, body: authResponse as unknown as Record<string, unknown> };
+}
+
+async function getPlayerNamesCollection(): Promise<Collection<PlayerNameRecord> | null> {
+  const roomsCol = await getRoomsCollection();
+  if (!roomsCol) return null;
+  const client = await globalStore.__snowSurpriseMongoClientPromise;
+  if (!client) return null;
+  const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';
+  const col = client.db(dbName).collection<PlayerNameRecord>('player_names');
+  if (!globalStore.__snowSurpriseMongoNamesIndexesReady) {
+    globalStore.__snowSurpriseMongoNamesIndexesReady = true;
+    await col.createIndex({ nameLower: 1 }, { unique: true }).catch(() => {});
+    await col.createIndex({ deviceId: 1 }, { unique: true }).catch(() => {});
+  }
+  return col;
+}
+
+export async function handleClaimPlayerName(body: Record<string, unknown>): Promise<ApiResult> {
+  const name = cleanPlayerName(body.name);
+  const deviceId = cleanDeviceId(body.deviceId);
+  if (name.length < 2) {
+    return { status: 400, body: { error: 'Please enter a name (2-20 letters or numbers).' } };
+  }
+  if (deviceId.length < 8) {
+    return { status: 400, body: { error: 'Invalid player session ID.' } };
+  }
+  const nameLower = name.toLowerCase();
+  const col = await getPlayerNamesCollection();
+
+  if (col) {
+    // Once a device claims a name, it remains static permanently.
+    const existingByDevice = await col.findOne({ deviceId });
+    if (existingByDevice) {
+      return {
+        status: 200,
+        body: { name: existingByDevice.name, locked: true },
+      };
+    }
+    const existingByName = await col.findOne({ nameLower });
+    if (existingByName) {
+      return {
+        status: 409,
+        body: { error: `"${name}" is already taken. Choose another unique name.` },
+      };
+    }
+    try {
+      await col.insertOne({
+        name,
+        nameLower,
+        deviceId,
+        createdAt: Date.now(),
+      });
+      return { status: 200, body: { name, locked: true } };
+    } catch (err) {
+      const code = (err as { code?: number })?.code;
+      if (code === 11000) {
+        const recheckDevice = await col.findOne({ deviceId });
+        if (recheckDevice) {
+          return { status: 200, body: { name: recheckDevice.name, locked: true } };
+        }
+        return {
+          status: 409,
+          body: { error: `"${name}" is already taken. Choose another unique name.` },
+        };
+      }
+      throw err;
+    }
+  }
+
+  const mem = getMemoryPlayerNames();
+  for (const rec of mem.values()) {
+    if (rec.deviceId === deviceId) {
+      return { status: 200, body: { name: rec.name, locked: true } };
+    }
+  }
+  if (mem.has(nameLower)) {
+    return {
+      status: 409,
+      body: { error: `"${name}" is already taken. Choose another unique name.` },
+    };
+  }
+  mem.set(nameLower, {
+    name,
+    nameLower,
+    deviceId,
+    createdAt: Date.now(),
+  });
+  return { status: 200, body: { name, locked: true } };
 }

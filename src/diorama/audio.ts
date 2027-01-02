@@ -22,13 +22,73 @@ export type GameSfx =
   | 'guardianDefeat'
   | 'levelComplete'
   | 'worldUnlock'
-  | 'campaignVictory';
+  | 'campaignVictory'
+  | 'ability';
+
+const ROOM_ALLOWED_SFX = new Set<GameSfx>([
+  'shoot',
+  'deathCrush',
+  'deathBlast',
+  'deathFall',
+  'teamWipe',
+]);
 
 export class MysticAudioEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
+  private musicGain: GainNode | null = null;
+  private sfxGain: GainNode | null = null;
+  private musicVol = 0.7;
+  private sfxVol = 0.9;
+  private roomAudioMode = false;
   private chimeTimer: number | null = null;
+  private ambientStarted = false;
   private active = false;
+
+  public getMusicVolume(): number {
+    return this.musicVol;
+  }
+
+  public getSfxVolume(): number {
+    return this.sfxVol;
+  }
+
+  public setMusicVolume(v: number): void {
+    this.musicVol = Math.max(0, Math.min(1, v));
+    if (this.musicGain && this.ctx) {
+      const target = this.roomAudioMode ? 0 : this.musicVol;
+      this.musicGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.05);
+    }
+  }
+
+  public setRoomAudioMode(inRoom: boolean): void {
+    this.roomAudioMode = inRoom;
+    if (!this.ctx || !this.musicGain) return;
+    const now = this.ctx.currentTime;
+    if (inRoom) {
+      this.musicGain.gain.cancelScheduledValues(now);
+      this.musicGain.gain.setTargetAtTime(0, now, 0.04);
+      if (this.chimeTimer !== null) {
+        window.clearTimeout(this.chimeTimer);
+        this.chimeTimer = null;
+      }
+    } else {
+      this.musicGain.gain.cancelScheduledValues(now);
+      this.musicGain.gain.setTargetAtTime(this.musicVol, now, 0.12);
+      if (this.active && !this.ambientStarted) {
+        this.startAmbient();
+      } else if (this.active && this.chimeTimer === null) {
+        this.scheduleNextChime();
+      }
+    }
+  }
+
+  public setSfxVolume(v: number): void {
+    this.sfxVol = Math.max(0, Math.min(1, v));
+    if (this.sfxGain && this.ctx) {
+      this.sfxGain.gain.setTargetAtTime(this.sfxVol, this.ctx.currentTime, 0.05);
+    }
+  }
 
   public isRunning(): boolean {
     return this.active;
@@ -61,10 +121,12 @@ export class MysticAudioEngine {
 
   public playSfx(kind: GameSfx): void {
     if (!this.active) return;
+    if (this.roomAudioMode && !ROOM_ALLOWED_SFX.has(kind)) return;
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
 
+    const dest = this.sfxGain ?? this.masterGain;
     const tone = (
       freq: number,
       dur: number,
@@ -80,7 +142,7 @@ export class MysticAudioEngine {
       g.gain.exponentialRampToValueAtTime(vol, now + delay + 0.02);
       g.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
       osc.connect(g);
-      g.connect(this.masterGain!);
+      g.connect(dest);
       osc.start(now + delay);
       osc.stop(now + delay + dur + 0.04);
     };
@@ -125,7 +187,7 @@ export class MysticAudioEngine {
         const ng = ctx.createGain();
         ng.gain.value = 0.28;
         ns.connect(ng);
-        ng.connect(this.masterGain!);
+        ng.connect(dest);
         ns.start(now);
         break;
       }
@@ -197,6 +259,11 @@ export class MysticAudioEngine {
           tone(f, 1.1, i * 0.11, 'triangle', 0.2)
         );
         break;
+      case 'ability':
+        tone(440, 0.14, 0, 'sine', 0.2);
+        tone(659.25, 0.22, 0.05, 'triangle', 0.18);
+        tone(987.77, 0.28, 0.11, 'sine', 0.14);
+        break;
     }
   }
 
@@ -207,9 +274,32 @@ export class MysticAudioEngine {
 
     const master = ctx.createGain();
     master.gain.setValueAtTime(0.001, ctx.currentTime);
-    master.gain.exponentialRampToValueAtTime(0.24, ctx.currentTime + 1.0);
+    master.gain.exponentialRampToValueAtTime(0.28, ctx.currentTime + 1.0);
     master.connect(ctx.destination);
     this.masterGain = master;
+
+    const musicGain = ctx.createGain();
+    musicGain.gain.value = this.roomAudioMode ? 0 : this.musicVol;
+    musicGain.connect(master);
+    this.musicGain = musicGain;
+
+    const sfxGain = ctx.createGain();
+    sfxGain.gain.value = this.sfxVol;
+    sfxGain.connect(master);
+    this.sfxGain = sfxGain;
+
+    this.active = true;
+    this.ambientStarted = false;
+    if (!this.roomAudioMode) {
+      this.startAmbient();
+    }
+  }
+
+  private startAmbient(): void {
+    if (!this.ctx || !this.musicGain || this.ambientStarted || this.roomAudioMode) return;
+    const ctx = this.ctx;
+    const musicGain = this.musicGain;
+    this.ambientStarted = true;
 
     // Gentle filtered arctic wind loop
     const bufferSize = ctx.sampleRate * 3;
@@ -247,7 +337,7 @@ export class MysticAudioEngine {
     windGain.gain.value = 0.24;
     noise.connect(filter);
     filter.connect(windGain);
-    windGain.connect(master);
+    windGain.connect(musicGain);
     noise.start();
 
     // Subtle deep harmonic pad
@@ -258,13 +348,24 @@ export class MysticAudioEngine {
       const g = ctx.createGain();
       g.gain.value = 0.035;
       osc.connect(g);
-      g.connect(master);
+      g.connect(musicGain);
       osc.start();
     }
 
+    this.scheduleNextChime(900);
+  }
+
+  private scheduleNextChime(initialDelay?: number): void {
+    if (this.chimeTimer !== null) {
+      window.clearTimeout(this.chimeTimer);
+      this.chimeTimer = null;
+    }
+    if (!this.active || this.roomAudioMode) return;
     const chimeScale = [587.33, 659.25, 783.99, 880.0, 1046.5, 1174.66];
-    const scheduleChime = () => {
-      if (!this.active || !this.ctx || !this.masterGain) return;
+    const delay = initialDelay ?? 2400 + Math.random() * 3400;
+    this.chimeTimer = window.setTimeout(() => {
+      this.chimeTimer = null;
+      if (!this.active || this.roomAudioMode || !this.ctx || !this.musicGain) return;
       const now = this.ctx.currentTime;
       const freq = chimeScale[Math.floor(Math.random() * chimeScale.length)];
       const osc = this.ctx.createOscillator();
@@ -275,21 +376,16 @@ export class MysticAudioEngine {
       g.gain.exponentialRampToValueAtTime(0.05, now + 0.06);
       g.gain.exponentialRampToValueAtTime(0.0001, now + 3.0);
       osc.connect(g);
-      g.connect(this.masterGain);
+      g.connect(this.musicGain);
       osc.start(now);
       osc.stop(now + 3.2);
-      this.chimeTimer = window.setTimeout(
-        scheduleChime,
-        2400 + Math.random() * 3400
-      );
-    };
-    this.chimeTimer = window.setTimeout(scheduleChime, 900);
-
-    this.active = true;
+      this.scheduleNextChime();
+    }, delay);
   }
 
   public stop(): void {
     this.active = false;
+    this.ambientStarted = false;
     if (this.chimeTimer !== null) {
       window.clearTimeout(this.chimeTimer);
       this.chimeTimer = null;
@@ -309,6 +405,8 @@ export class MysticAudioEngine {
     }
     this.ctx = null;
     this.masterGain = null;
+    this.musicGain = null;
+    this.sfxGain = null;
   }
 
   public dispose(): void {

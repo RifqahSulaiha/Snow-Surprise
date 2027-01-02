@@ -92,3 +92,119 @@ test('room creation is limited per IP', () => {
   assert.equal(allowed.filter(Boolean).length, 10);
   assert.equal(rooms.checkCreateRateLimit('203.0.113.2'), true);
 });
+
+test('room with password requires matching password to join by name and hides hash', async () => {
+  const created = await rooms.handleCreateRoom({
+    name: 'Host',
+    roomName: 'Secret Cabin',
+    password: 'frost',
+    maxMembers: 2,
+  });
+  assert.equal(created.status, 201);
+  const snap = created.body.room as rooms.PublicRoomSnapshot & Record<string, unknown>;
+  assert.equal(snap.hasPassword, true);
+  assert.equal('passwordHash' in snap, false);
+  assert.equal('passwordSalt' in snap, false);
+
+  const openList = await rooms.listOpenRooms();
+  assert.equal(openList[0]?.hasPassword, true);
+
+  const noPw = await rooms.handleJoinRoom({ name: 'Guest', roomName: 'Secret Cabin' });
+  assert.equal(noPw.status, 401);
+  assert.equal(noPw.body.passwordRequired, true);
+  assert.equal(noPw.body.roomName, 'Secret Cabin');
+  assert.equal(noPw.body.roomCode, snap.code);
+
+  const wrongPw = await rooms.handleJoinRoom({
+    name: 'Guest',
+    roomName: 'secret cabin',
+    password: 'wrong',
+  });
+  assert.equal(wrongPw.status, 403);
+  assert.equal(wrongPw.body.passwordRequired, true);
+  assert.equal(wrongPw.body.roomName, 'Secret Cabin');
+
+  const ok = await rooms.handleJoinRoom({
+    name: 'Guest',
+    roomName: 'secret cabin',
+    password: 'frost',
+  });
+  assert.equal(ok.status, 200);
+
+  const fullLocked = await rooms.handleJoinRoom({ name: 'Extra', roomName: 'Secret Cabin' });
+  assert.equal(fullLocked.status, 409);
+});
+
+test('room without password lets anyone join up to selected maxMembers', async () => {
+  const created = await rooms.handleCreateRoom({
+    name: 'Host',
+    roomName: 'Open Igloo',
+    maxMembers: 3,
+  });
+  assert.equal(created.status, 201);
+  assert.equal((created.body.room as rooms.PublicRoomSnapshot).hasPassword, false);
+
+  const guest1 = await rooms.handleJoinRoom({
+    name: 'Guest 1',
+    roomName: 'open igloo',
+  });
+  assert.equal(guest1.status, 200);
+
+  const guest2 = await rooms.handleJoinRoom({
+    name: 'Guest 2',
+    roomName: 'Open Igloo',
+  });
+  assert.equal(guest2.status, 200);
+
+  const guest3 = await rooms.handleJoinRoom({
+    name: 'Guest 3',
+    roomName: 'Open Igloo',
+  });
+  assert.equal(guest3.status, 409);
+});
+
+test('unique player name claim rejects duplicates and locks permanently per device', async () => {
+  const first = await rooms.handleClaimPlayerName({
+    name: 'FrostNova',
+    deviceId: 'dev-unique-test-1',
+  });
+  assert.equal(first.status, 200);
+  assert.equal(first.body.name, 'FrostNova');
+  assert.equal(first.body.locked, true);
+
+  const duplicate = await rooms.handleClaimPlayerName({
+    name: 'frostnova',
+    deviceId: 'dev-unique-test-2',
+  });
+  assert.equal(duplicate.status, 409);
+
+  // Same device trying to rename keeps original static name
+  const renameAttempt = await rooms.handleClaimPlayerName({
+    name: 'OtherName',
+    deviceId: 'dev-unique-test-1',
+  });
+  assert.equal(renameAttempt.status, 200);
+  assert.equal(renameAttempt.body.name, 'FrostNova');
+
+  const second = await rooms.handleClaimPlayerName({
+    name: 'GlacierFox',
+    deviceId: 'dev-unique-test-2',
+  });
+  assert.equal(second.status, 200);
+  assert.equal(second.body.name, 'GlacierFox');
+});
+
+test('joining a room rejects duplicate active player name', async () => {
+  const created = await rooms.handleCreateRoom({
+    name: 'AlphaHero',
+    roomName: 'Name Guard Room',
+    maxMembers: 4,
+  });
+  assert.equal(created.status, 201);
+
+  const dupJoin = await rooms.handleJoinRoom({
+    name: 'alphahero',
+    roomName: 'Name Guard Room',
+  });
+  assert.equal(dupJoin.status, 409);
+});
