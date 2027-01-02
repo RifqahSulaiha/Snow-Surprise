@@ -92,6 +92,8 @@ export default function App() {
   const audioRef = useRef<MysticAudioEngine | null>(null);
   const bridgeRef = useRef<EngineExternalBridge | null>(null);
   const prevRoomMemberIdsRef = useRef<Set<string>>(new Set());
+  const activeLevelIdRef = useRef<number>(1);
+  activeLevelIdRef.current = activeLevelId;
 
   // Real-time multiplayer room, chat & microphone voice state
   const mpRef = useRef<MultiplayerClient | null>(null);
@@ -225,10 +227,13 @@ export default function App() {
         bridgeRef.current?.pushWorldEvent(evt);
       },
       onLevelRestart: (evt) => {
-        bridgeRef.current?.triggerExternalDeath(evt.victimName, evt.cause, evt.deathKind);
-        window.setTimeout(() => {
+        setPaused(false);
+        setRoomPanelOpen(false);
+        if (evt.levelId !== activeLevelIdRef.current) {
           startLevelLocal(evt.levelId, true);
-        }, 1850);
+          return;
+        }
+        bridgeRef.current?.triggerExternalDeath(evt.victimName, evt.cause, evt.deathKind);
       },
       onLevelComplete: (lvlId) => {
         const lvl = getLevelById(lvlId);

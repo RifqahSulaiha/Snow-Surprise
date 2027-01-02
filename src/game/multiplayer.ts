@@ -624,11 +624,17 @@ export class MultiplayerClient {
     ch.bind('client-player-died', (raw: unknown) => {
       if (!raw || typeof raw !== 'object') return;
       const d = raw as Record<string, unknown>;
+      const victimId = cleanText(d.victimId, 40);
+      if (victimId && victimId === this.selfId) return;
       const rawKind = cleanText(d.deathKind, 24);
+      const rawLevelId = Number(d.levelId);
       this.callbacks.onLevelRestart?.({
-        levelId: this.room?.levelId ?? 1,
+        levelId:
+          Number.isInteger(rawLevelId) && rawLevelId >= 1 && rawLevelId <= 20
+            ? rawLevelId
+            : this.room?.levelId ?? 1,
         runNonce: this.room?.runNonce ?? 1,
-        victimId: cleanText(d.victimId, 40),
+        victimId,
         victimName: cleanText(d.victimName, 20) || 'Teammate',
         cause: cleanText(d.cause, 80) || 'CLAIMED BY THE FROST',
         deathKind: rawKind === 'death-blast' || rawKind === 'death-fall' ? rawKind : 'death-crush',
@@ -882,12 +888,25 @@ export class MultiplayerClient {
 
   public sendPlayerDied(cause: string, deathKind: string): void {
     if (!this.room || !this.selfId) return;
+    const safeCause = cleanText(cause, 80) || 'CLAIMED BY THE FROST';
     this.triggerClientEvent('client-player-died', {
+      levelId: this.room.levelId,
       victimId: this.selfId,
       victimName: this.selfName,
-      cause,
+      cause: safeCause,
       deathKind,
     });
+    const sysMsg: ChatMessage = {
+      id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      senderId: this.selfId,
+      senderName: 'System',
+      heroId: this.selfHero,
+      text: `${this.selfName} died (${safeCause}). Restarting level for the room — completed tasks stay saved.`,
+      timestamp: Date.now(),
+      system: true,
+    };
+    this.callbacks.onChatMessage?.(sysMsg);
+    this.triggerClientEvent('client-chat-message', { message: sysMsg });
   }
 
   public sendLevelComplete(levelId: number): void {

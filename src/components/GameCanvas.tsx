@@ -2385,7 +2385,7 @@ export function GameCanvas({
             burstParticles.splice(i, 1);
           }
         }
-        if (wipeTimer <= 0 && !propsRef.current.inRoom) {
+        if (wipeTimer <= 0) {
           buildLevel(lvl, true);
         }
         emitHud(false, null);
