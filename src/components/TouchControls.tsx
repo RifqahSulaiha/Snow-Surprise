@@ -22,6 +22,7 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
     typeof window !== 'undefined' ? window.innerHeight > window.innerWidth && window.innerWidth <= 700 : false
   );
   const [knob, setKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [stickActive, setStickActive] = useState(false);
   const [sprintOn, setSprintOn] = useState(false);
 
   const stickRef = useRef<HTMLDivElement | null>(null);
@@ -48,6 +49,7 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
       pointerIdRef.current = null;
       lastVecRef.current = { x: 0, y: 0 };
       setKnob({ x: 0, y: 0 });
+      setStickActive(false);
       bridgeRef.current?.setVirtualInput(0, 0, false);
     }
   }, [active, bridgeRef]);
@@ -60,7 +62,7 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
     const rect = el.getBoundingClientRect();
     const cx = rect.left + rect.width * 0.5;
     const cy = rect.top + rect.height * 0.5;
-    const maxR = Math.max(24, rect.width * 0.36);
+    const maxR = Math.max(28, rect.width * 0.38);
     let dx = clientX - cx;
     let dy = clientY - cy;
     const dist = Math.hypot(dx, dy);
@@ -68,8 +70,16 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
       dx = (dx / dist) * maxR;
       dy = (dy / dist) * maxR;
     }
-    const nx = Math.abs(dx / maxR) < 0.08 ? 0 : dx / maxR;
-    const ny = Math.abs(dy / maxR) < 0.08 ? 0 : dy / maxR;
+    const rawMag = Math.min(1, dist / maxR);
+    const deadzone = 0.1;
+    let nx = 0;
+    let ny = 0;
+    if (rawMag >= deadzone && dist > 0.001) {
+      // Smooth curved response: gentle micro-control near center, crisp full run near rim
+      const scaled = Math.pow((rawMag - deadzone) / (1 - deadzone), 1.15);
+      nx = (dx / dist) * scaled;
+      ny = (dy / dist) * scaled;
+    }
     lastVecRef.current = { x: nx, y: ny };
     setKnob({ x: dx, y: dy });
     bridgeRef.current?.setVirtualInput(nx, ny, sprintRef.current);
@@ -79,6 +89,7 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
     pointerIdRef.current = null;
     lastVecRef.current = { x: 0, y: 0 };
     setKnob({ x: 0, y: 0 });
+    setStickActive(false);
     bridgeRef.current?.setVirtualInput(0, 0, sprintRef.current);
   };
 
@@ -114,6 +125,7 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
           onPointerDown={(e) => {
             if (pointerIdRef.current !== null) return;
             pointerIdRef.current = e.pointerId;
+            setStickActive(true);
             e.currentTarget.setPointerCapture(e.pointerId);
             updateStickFromClient(e.clientX, e.clientY);
           }}
@@ -129,13 +141,20 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
             if (pointerIdRef.current !== e.pointerId) return;
             resetStick();
           }}
-          className="relative flex h-28 w-28 items-center justify-center rounded-full border-2 border-cyan-300/35 bg-[#061229]/60 shadow-lg sm:h-32 sm:w-32"
+          className={`relative flex h-32 w-32 items-center justify-center rounded-full border-2 bg-[#061229]/65 shadow-lg transition-colors sm:h-36 sm:w-36 ${
+            stickActive ? 'border-cyan-300/80 shadow-[0_0_24px_rgba(34,211,238,0.28)]' : 'border-cyan-300/35'
+          }`}
           style={{ touchAction: 'none' }}
           aria-label="Move Joystick"
         >
           <div className="pointer-events-none absolute inset-3 rounded-full border border-cyan-300/15" />
+          <div className="pointer-events-none absolute h-2 w-2 rounded-full bg-cyan-300/30" />
           <div
-            className="pointer-events-none h-12 w-12 rounded-full border-2 border-cyan-200/80 bg-cyan-400/35 shadow-inner sm:h-14 sm:w-14"
+            className={`pointer-events-none h-12 w-12 rounded-full border-2 shadow-inner transition-colors sm:h-14 sm:w-14 ${
+              stickActive
+                ? 'border-cyan-100 bg-cyan-300/50'
+                : 'border-cyan-200/80 bg-cyan-400/35'
+            }`}
             style={{
               transform: `translate(${knob.x}px, ${knob.y}px)`,
             }}
@@ -192,14 +211,14 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
               <Hand className="h-5 w-5" />
             </button>
           </div>
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-3">
             <button
               type="button"
               onPointerDown={(e) => {
                 e.preventDefault();
                 bridgeRef.current?.triggerVirtualAction('shoot');
               }}
-              className="flex h-14 w-14 items-center justify-center rounded-full border-2 border-violet-300/60 bg-violet-500/30 text-violet-100 shadow-lg active:scale-95 active:bg-violet-400/60"
+              className="flex h-[60px] w-[60px] items-center justify-center rounded-full border-2 border-violet-300/65 bg-violet-500/30 text-violet-100 shadow-lg active:scale-95 active:bg-violet-400/60"
               aria-label="Shoot Frost Bolt"
             >
               <Crosshair className="h-6 w-6" />
@@ -210,10 +229,10 @@ export function TouchControls({ bridgeRef, active }: TouchControlsProps) {
                 e.preventDefault();
                 bridgeRef.current?.triggerVirtualAction('jump');
               }}
-              className="flex h-16 w-16 items-center justify-center rounded-full border-2 border-cyan-300/75 bg-cyan-400/30 text-cyan-50 shadow-lg active:scale-95 active:bg-cyan-300/60"
+              className="flex h-[70px] w-[70px] items-center justify-center rounded-full border-2 border-cyan-300/80 bg-cyan-400/30 text-cyan-50 shadow-lg active:scale-95 active:bg-cyan-300/60"
               aria-label="Jump"
             >
-              <ArrowUp className="h-7 w-7" />
+              <ArrowUp className="h-8 w-8" />
             </button>
           </div>
         </div>

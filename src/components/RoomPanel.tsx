@@ -12,6 +12,8 @@ import {
   Play,
   RefreshCw,
   Send,
+  Trophy,
+  UserMinus,
   Users,
   X,
 } from 'lucide-react';
@@ -92,6 +94,8 @@ interface RoomPanelProps {
   onRetryConnection?: () => void;
   initialJoinCode?: string;
   onToggleReady?: (ready: boolean) => void;
+  onKickMember?: (memberId: string) => void;
+  onOpenLeaderboard?: (levelId: number) => void;
 }
 
 export function RoomPanel({
@@ -125,6 +129,8 @@ export function RoomPanel({
   onRetryConnection,
   initialJoinCode,
   onToggleReady,
+  onKickMember,
+  onOpenLeaderboard,
 }: RoomPanelProps) {
   const [maxMembers, setMaxMembers] = useState(2);
   const [roomName, setRoomName] = useState('');
@@ -788,9 +794,23 @@ export function RoomPanel({
                           {m.name} {m.id === selfId ? '(You)' : ''}
                         </span>
                       </div>
-                      <span className="text-slate-400">
-                        {hero.name} {m.isHost ? '· Host' : ''}
-                      </span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-slate-400">
+                          {hero.name} {m.isHost ? '· Host' : ''}
+                        </span>
+                        {isHost && m.id !== selfId && onKickMember && (
+                          <button
+                            type="button"
+                            onClick={() => onKickMember(m.id)}
+                            aria-label={`Remove ${m.name} from room`}
+                            title={`Kick ${m.name}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-rose-400/35 bg-rose-950/40 px-1.5 py-0.5 text-[10px] font-medium text-rose-200 transition-colors hover:border-rose-300 hover:bg-rose-900/70 hover:text-white"
+                          >
+                            <UserMinus className="h-3 w-3" />
+                            <span>Kick</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -917,6 +937,17 @@ export function RoomPanel({
                     </span>
                   )}
                 </button>
+                {onOpenLeaderboard && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenLeaderboard(room.levelId)}
+                    aria-label="Open room leaderboard"
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/35 bg-amber-950/25 px-3 py-2.5 text-xs font-medium text-amber-200 hover:border-amber-300 hover:text-white"
+                  >
+                    <Trophy className="h-3.5 w-3.5" />
+                    <span>Times</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onLeaveRoom}

@@ -11,7 +11,9 @@ import {
   handleAuthenticatedRoomAction,
   handleClaimPlayerName,
   handleCreateRoom,
+  handleGetLeaderboard,
   handleJoinRoom,
+  handleSubmitLeaderboard,
   isAllowedOrigin,
   isApinatorConfigured,
   isMongoConfigured,
@@ -158,6 +160,16 @@ async function startServer() {
       }
       if (action === 'claimName') {
         const result = await handleClaimPlayerName(body);
+        res.status(result.status).json(result.body);
+        return;
+      }
+      if (action === 'leaderboard') {
+        const result = await handleGetLeaderboard(body);
+        res.status(result.status).json(result.body);
+        return;
+      }
+      if (action === 'submitScore') {
+        const result = await handleSubmitLeaderboard(body);
         res.status(result.status).json(result.body);
         return;
       }

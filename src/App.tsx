@@ -20,6 +20,7 @@ import {
   Sparkles,
   Star,
   Timer,
+  Trophy,
   Users,
   Volume2,
   VolumeX,
@@ -30,6 +31,7 @@ import {
   GameplayHudSnapshot,
   ShowcaseSelection,
 } from './components/GameCanvas';
+import { LeaderboardModal } from './components/LeaderboardModal';
 import { PlayerNameGate } from './components/PlayerNameGate';
 import { RoomPanel } from './components/RoomPanel';
 import { SettingsDrawer } from './components/SettingsDrawer';
@@ -55,6 +57,7 @@ import {
   MultiplayerClient,
   RealtimeConnectionStatus,
   RoomSnapshot,
+  submitLeaderboardScore,
 } from './game/multiplayer';
 import {
   CampaignSaveData,
@@ -130,6 +133,12 @@ export default function App() {
   const mpRef = useRef<MultiplayerClient | null>(null);
   const [roomPanelOpen, setRoomPanelOpen] = useState(false);
   const [chatDrawerOpen, setChatDrawerOpen] = useState(false);
+  const [unreadChatCount, setUnreadChatCount] = useState(0);
+  const chatDrawerOpenRef = useRef(false);
+  chatDrawerOpenRef.current = chatDrawerOpen;
+  const [leaderboardOpen, setLeaderboardOpen] = useState(false);
+  const [leaderboardLevelId, setLeaderboardLevelId] = useState(1);
+  const [kickedNotice, setKickedNotice] = useState<string | null>(null);
   const [hudChatInput, setHudChatInput] = useState('');
   const [mpConnected, setMpConnected] = useState(false);
   const [mpStatus, setMpStatus] = useState<RealtimeConnectionStatus>('disconnected');
@@ -177,6 +186,9 @@ export default function App() {
 
   const preRoomSoundRef = useRef<boolean | null>(null);
   const inRoomRef = useRef(false);
+  const seenChatRef = useRef<
+    Array<{ id: string; senderId: string; text: string; system: boolean; timestamp: number }>
+  >([]);
 
   useEffect(() => {
     const engine = audioRef.current;
@@ -264,9 +276,11 @@ export default function App() {
         if (sid) setSelfId(sid);
         if (!nextRoom) {
           prevRoomMemberIdsRef.current.clear();
+          seenChatRef.current = [];
           bridgeRef.current?.clearRemotePlayers();
           setChat([]);
           setChatDrawerOpen(false);
+          setUnreadChatCount(0);
         } else {
           setRoomError(null);
           setPasswordChallenge(null);
@@ -287,7 +301,19 @@ export default function App() {
       onRoomStarted: (_nextRoom, levelId) => {
         playSfx('roomJoin');
         setRoomPanelOpen(false);
+        setKickedNotice(null);
         startLevelLocal(levelId);
+      },
+      onRoomResumed: () => {
+        setRoomError(null);
+        setKickedNotice(null);
+      },
+      onKicked: (msg) => {
+        setRoomError(msg);
+        setKickedNotice(msg);
+        setChatDrawerOpen(false);
+        setUnreadChatCount(0);
+        setRoomPanelOpen(true);
       },
       onRoomError: (msg) => setRoomError(msg),
       onPasswordRequired: (info) => {
@@ -295,10 +321,51 @@ export default function App() {
         setPasswordChallenge(info);
       },
       onPendingChange: (p) => setRoomPending(p),
-      onChatHistory: (msgs) => setChat(msgs),
+      onChatHistory: (msgs) => {
+        const deduped: ChatMessage[] = [];
+        const seenIds = new Set<string>();
+        for (const m of msgs) {
+          if (seenIds.has(m.id)) continue;
+          seenIds.add(m.id);
+          deduped.push(m);
+        }
+        const trimmed = deduped.slice(-80);
+        seenChatRef.current = trimmed.map((m) => ({
+          id: m.id,
+          senderId: m.senderId,
+          text: m.text,
+          system: Boolean(m.system),
+          timestamp: m.timestamp,
+        }));
+        setChat(trimmed);
+      },
       onChatMessage: (msg) => {
+        const isDuplicate = seenChatRef.current.some(
+          (m) =>
+            m.id === msg.id ||
+            (m.senderId === msg.senderId &&
+              m.text === msg.text &&
+              m.system === Boolean(msg.system) &&
+              Math.abs(m.timestamp - msg.timestamp) < 4000)
+        );
+        if (isDuplicate) return;
+        seenChatRef.current = [
+          ...seenChatRef.current.slice(-79),
+          {
+            id: msg.id,
+            senderId: msg.senderId,
+            text: msg.text,
+            system: Boolean(msg.system),
+            timestamp: msg.timestamp,
+          },
+        ];
         setChat((prev) => [...prev.slice(-79), msg]);
-        if (!msg.system) playSfx('chatMsg');
+        if (!msg.system) {
+          playSfx('chatMsg');
+          if (!chatDrawerOpenRef.current) {
+            setUnreadChatCount((c) => Math.min(99, c + 1));
+          }
+        }
       },
       onPlayerState: (pid, name, state) => {
         if (pid === client.getSelfId()) return;
@@ -346,6 +413,14 @@ export default function App() {
       mpRef.current = null;
     };
   }, [playSfx, startLevelLocal]);
+
+  // Attempt seamless room reconnect after a refresh/brief drop once name is available.
+  const resumedOnceRef = useRef(false);
+  useEffect(() => {
+    if (resumedOnceRef.current || !save.player.playerName) return;
+    resumedOnceRef.current = true;
+    mpRef.current?.tryResumeRoom();
+  }, [save.player.playerName]);
 
   // Solo players never need a realtime connection, so connect on first use.
   useEffect(() => {
@@ -402,6 +477,20 @@ export default function App() {
         mpRef.current?.sendLevelComplete(lvl.id);
       }
 
+      if (playerName.trim().length >= 2) {
+        submitLeaderboardScore({
+          levelId: lvl.id,
+          mode: room ? 'coop' : 'solo',
+          roomCode: room?.code,
+          playerName: playerName.trim(),
+          heroId: save.player.selectedHero,
+          elapsedMs: runStats.elapsedMs,
+          deaths: runStats.deaths,
+          stars: earnedStars,
+          members: room ? room.members.map((m) => m.name) : [playerName.trim()],
+        });
+      }
+
       if (lvl.id === 20) {
         playSfx('campaignVictory');
         setScreen('campaign-victory');
@@ -413,7 +502,7 @@ export default function App() {
         setScreen('level-complete');
       }
     },
-    [activeLevelId, playSfx, room, save.levelStats]
+    [activeLevelId, playSfx, playerName, room, save.levelStats, save.player.selectedHero]
   );
 
   const handlePlayerDied = useCallback(
@@ -502,8 +591,9 @@ export default function App() {
         showcase={showcase}
         activeLevel={activeLevel}
         paused={paused}
-        renderPaused={roomPanelOpen || settingsOpen}
+        renderPaused={roomPanelOpen || settingsOpen || leaderboardOpen}
         graphicsQuality={save.player.graphicsQuality ?? 'high'}
+        autoFollowCamera={save.player.autoFollowCamera ?? true}
         levelRunId={levelRunId}
         bridgeRef={bridgeRef}
         onHudUpdate={setHud}
@@ -972,6 +1062,17 @@ export default function App() {
             >
               <span>Menu</span>
             </button>
+            <button
+              type="button"
+              onClick={() => {
+                setLeaderboardLevelId(selectedWorld.startLevel);
+                setLeaderboardOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/35 bg-[#1c1608]/90 px-3 py-2 text-xs font-medium text-amber-200 transition-colors hover:border-amber-300 hover:text-white whitespace-nowrap shrink-0"
+            >
+              <Trophy className="h-3.5 w-3.5" />
+              <span>Leaderboard</span>
+            </button>
           </div>
           <div className="mx-auto my-auto w-full max-w-5xl pb-6">
             <h2 className="font-display text-3xl font-medium text-white">
@@ -1182,13 +1283,22 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       mpRef.current?.resumeAudioPlayback();
-                      setChatDrawerOpen((c) => !c);
+                      setChatDrawerOpen((c) => {
+                        const next = !c;
+                        if (next) setUnreadChatCount(0);
+                        return next;
+                      });
                     }}
                     aria-label="Toggle room chat"
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-400/25 bg-[#091226]/90 px-2.5 py-2 text-xs font-medium text-slate-100 hover:border-cyan-300/50 hover:text-white"
+                    className="relative inline-flex items-center gap-1.5 rounded-lg border border-slate-400/25 bg-[#091226]/90 px-2.5 py-2 text-xs font-medium text-slate-100 hover:border-cyan-300/50 hover:text-white"
                   >
                     <MessageSquare className="h-3.5 w-3.5 text-cyan-300" />
-                    <span>Chat {chat.length > 0 ? `(${chat.length})` : ''}</span>
+                    <span>Chat</span>
+                    {unreadChatCount > 0 && !chatDrawerOpen && (
+                      <span className="ml-0.5 rounded-full bg-amber-400 px-1.5 py-0.5 text-[10px] font-bold leading-none text-slate-950 tabular-nums">
+                        {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                      </span>
+                    )}
                   </button>
                   <button
                     type="button"
@@ -1500,6 +1610,17 @@ export default function App() {
               )}
               <button
                 type="button"
+                onClick={() => {
+                  setLeaderboardLevelId(activeLevel.id);
+                  setLeaderboardOpen(true);
+                }}
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-amber-400/40 bg-amber-950/25 py-2.5 text-sm font-medium text-amber-200 hover:border-amber-300 hover:text-white"
+              >
+                <Trophy className="h-4 w-4" />
+                <span>View Leaderboard</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => startLevel(activeLevel.id)}
                 className="rounded-xl border border-slate-400/25 py-2.5 text-sm text-slate-200 hover:bg-slate-800"
               >
@@ -1651,6 +1772,11 @@ export default function App() {
         onDisableMic={() => mpRef.current?.disableMic()}
         onRetryConnection={() => mpRef.current?.retryNow()}
         initialJoinCode={inviteJoinCode}
+        onKickMember={(memberId) => mpRef.current?.kickMember(memberId)}
+        onOpenLeaderboard={(lvlId) => {
+          setLeaderboardLevelId(lvlId);
+          setLeaderboardOpen(true);
+        }}
       />
 
       <SettingsDrawer
@@ -1681,7 +1807,38 @@ export default function App() {
             player: { ...prev.player, graphicsQuality: q },
           }));
         }}
+        autoFollowCamera={save.player.autoFollowCamera ?? true}
+        onToggleAutoFollowCamera={() => {
+          updateSave((prev) => ({
+            ...prev,
+            player: {
+              ...prev.player,
+              autoFollowCamera: !(prev.player.autoFollowCamera ?? true),
+            },
+          }));
+        }}
       />
+
+      <LeaderboardModal
+        open={leaderboardOpen}
+        onClose={() => setLeaderboardOpen(false)}
+        initialLevelId={leaderboardLevelId}
+        roomCode={room?.code ?? null}
+        currentPlayerName={playerName}
+      />
+
+      {kickedNotice && !roomPanelOpen && (
+        <div className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-xl border border-rose-400/45 bg-[#1b0b12]/95 px-4 py-2.5 text-xs text-rose-100 shadow-xl">
+          <span>{kickedNotice}</span>
+          <button
+            type="button"
+            onClick={() => setKickedNotice(null)}
+            className="rounded px-2 py-0.5 text-[11px] font-semibold text-rose-200 hover:bg-rose-900/60"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {!save.player.playerName && (
         <PlayerNameGate

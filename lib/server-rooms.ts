@@ -84,6 +84,22 @@ export interface PublicRoomSnapshot {
   };
 }
 
+export interface LeaderboardEntryRecord {
+  id: string;
+  levelId: number;
+  mode: 'solo' | 'coop';
+  roomCode: string;
+  playerName: string;
+  playerNameLower: string;
+  heroId: HeroId;
+  elapsedMs: number;
+  deaths: number;
+  stars: 1 | 2 | 3;
+  members: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
 // ---------- Environment helpers ----------
 export function isApinatorConfigured(): boolean {
   return Boolean(
@@ -377,8 +393,10 @@ const globalStore = globalThis as typeof globalThis & {
   __snowSurpriseMongoClientPromise?: Promise<MongoClient>;
   __snowSurpriseMemoryRooms?: Map<string, RoomRecord>;
   __snowSurpriseMemoryNames?: Map<string, PlayerNameRecord>;
+  __snowSurpriseMemoryLeaderboard?: Map<string, LeaderboardEntryRecord>;
   __snowSurpriseMongoIndexesReady?: boolean;
   __snowSurpriseMongoNamesIndexesReady?: boolean;
+  __snowSurpriseMongoLeaderboardIndexesReady?: boolean;
   __snowSurpriseMongoRetryAfter?: number;
 };
 
@@ -398,6 +416,13 @@ function getMemoryPlayerNames(): Map<string, PlayerNameRecord> {
     globalStore.__snowSurpriseMemoryNames = new Map<string, PlayerNameRecord>();
   }
   return globalStore.__snowSurpriseMemoryNames;
+}
+
+function getMemoryLeaderboard(): Map<string, LeaderboardEntryRecord> {
+  if (!globalStore.__snowSurpriseMemoryLeaderboard) {
+    globalStore.__snowSurpriseMemoryLeaderboard = new Map<string, LeaderboardEntryRecord>();
+  }
+  return globalStore.__snowSurpriseMemoryLeaderboard;
 }
 
 async function getRoomsCollection(): Promise<Collection<RoomRecord> | null> {
@@ -627,6 +652,7 @@ function makeSystemMessage(text: string): ChatMessageRecord {
 }
 
 function appendChat(room: RoomRecord, msg: ChatMessageRecord): void {
+  if (room.chat.some((existing) => existing.id === msg.id)) return;
   room.chat.push(msg);
   if (room.chat.length > 80) room.chat.splice(0, room.chat.length - 80);
 }
@@ -854,6 +880,51 @@ export async function handleAuthenticatedRoomAction(
     return { status: 200, body: { ok: true } };
   }
 
+  if (action === 'resume') {
+    await touchMember(room.code, member.id);
+    return {
+      status: 200,
+      body: {
+        ok: true,
+        playerId: member.id,
+        room: serializeRoom(room),
+        chat: room.chat,
+        channelName: roomChannelName(room.code),
+      },
+    };
+  }
+
+  if (action === 'kick') {
+    if (room.hostId !== member.id) {
+      return { status: 403, body: { error: 'Only the host can kick players.' } };
+    }
+    const targetId = cleanString(body.targetId, 64);
+    if (!targetId) return { status: 400, body: { error: 'Missing player ID.' } };
+    if (targetId === member.id) {
+      return { status: 400, body: { error: 'Host cannot kick themselves.' } };
+    }
+    const target = room.members.find((m) => m.id === targetId);
+    if (!target) {
+      return { status: 404, body: { error: 'Player not found in this room.' } };
+    }
+    room.members = room.members.filter((m) => m.id !== targetId);
+    const kickMsg = makeSystemMessage(`${target.name} was removed by the host.`);
+    appendChat(room, kickMsg);
+    await saveRoom(room);
+    const serialized = serializeRoom(room);
+    await triggerRoomEvent(room.code, 'room:updated', {
+      room: serialized,
+      leftId: targetId,
+      kickedId: targetId,
+    });
+    await triggerRoomEvent(room.code, 'chat:message', { message: kickMsg });
+    await triggerRoomEvent(room.code, 'member:kicked', {
+      targetId,
+      targetName: target.name,
+    });
+    return { status: 200, body: { ok: true, room: serialized, kickedId: targetId } };
+  }
+
   if (action === 'leave') {
     room.members = room.members.filter((m) => m.id !== member.id);
     if (room.members.length === 0) {
@@ -976,8 +1047,10 @@ export async function handleAuthenticatedRoomAction(
   if (action === 'chat') {
     const text = cleanString(body.text, 240);
     if (!text) return { status: 400, body: { error: 'Empty message.' } };
+    const rawClientMsgId = typeof body.clientMsgId === 'string' ? body.clientMsgId.trim() : '';
+    const clientMsgId = /^msg-[A-Za-z0-9_-]{4,48}$/.test(rawClientMsgId) ? rawClientMsgId : '';
     const chatMsg: ChatMessageRecord = {
-      id: `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
+      id: clientMsgId || `msg-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`,
       senderId: member.id,
       senderName: member.name,
       heroId: member.heroId,
@@ -1130,3 +1203,177 @@ export async function handleClaimPlayerName(body: Record<string, unknown>): Prom
   });
   return { status: 200, body: { name, locked: true } };
 }
+
+// ---------- Speedrun Leaderboards (Global & Room per level) ----------
+const LEADERBOARD_MAX_MEMORY_ENTRIES = 2000;
+const LEADERBOARD_MIN_MS = 5_000;
+const LEADERBOARD_MAX_MS = 3_600_000;
+
+async function getLeaderboardCollection(): Promise<Collection<LeaderboardEntryRecord> | null> {
+  const roomsCol = await getRoomsCollection();
+  if (!roomsCol) return null;
+  const client = await globalStore.__snowSurpriseMongoClientPromise;
+  if (!client) return null;
+  const dbName = process.env.MONGODB_DB_NAME?.trim() || 'snow_surprise';
+  const col = client.db(dbName).collection<LeaderboardEntryRecord>('leaderboards');
+  if (!globalStore.__snowSurpriseMongoLeaderboardIndexesReady) {
+    globalStore.__snowSurpriseMongoLeaderboardIndexesReady = true;
+    await col.createIndex({ id: 1 }, { unique: true }).catch(() => {});
+    await col.createIndex({ levelId: 1, elapsedMs: 1, deaths: 1 }).catch(() => {});
+    await col.createIndex({ roomCode: 1, levelId: 1, elapsedMs: 1 }).catch(() => {});
+  }
+  return col;
+}
+
+function isBetterRun(
+  elapsedMs: number,
+  deaths: number,
+  stars: number,
+  existing: LeaderboardEntryRecord
+): boolean {
+  if (elapsedMs < existing.elapsedMs) return true;
+  if (elapsedMs === existing.elapsedMs && deaths < existing.deaths) return true;
+  if (elapsedMs === existing.elapsedMs && deaths === existing.deaths && stars > existing.stars) return true;
+  return false;
+}
+
+export async function handleSubmitLeaderboard(body: Record<string, unknown>): Promise<ApiResult> {
+  const levelId = clampInt(body.levelId, 1, 20, 0);
+  if (levelId < 1 || levelId > 20) {
+    return { status: 400, body: { error: 'Invalid level ID.' } };
+  }
+  const mode: 'solo' | 'coop' = body.mode === 'coop' ? 'coop' : 'solo';
+  const elapsedMs = Math.round(Number(body.elapsedMs));
+  if (!Number.isFinite(elapsedMs) || elapsedMs < LEADERBOARD_MIN_MS || elapsedMs > LEADERBOARD_MAX_MS) {
+    return { status: 400, body: { error: 'Invalid completion time.' } };
+  }
+  const deaths = clampInt(body.deaths, 0, 999, 0);
+  const stars = clampInt(body.stars, 1, 3, 1) as 1 | 2 | 3;
+  const playerName = cleanPlayerName(body.playerName);
+  if (playerName.length < 2) {
+    return { status: 400, body: { error: 'Valid player name required.' } };
+  }
+  const heroId = safeHero(body.heroId);
+  const roomCode = mode === 'coop' ? cleanRoomCode(body.roomCode) : '';
+  const membersRaw = Array.isArray(body.members) ? body.members : [];
+  const members = membersRaw
+    .map((m) => cleanPlayerName(m))
+    .filter((m) => m.length >= 2)
+    .slice(0, MAX_ROOM_MEMBERS);
+  const playerNameLower = playerName.toLowerCase();
+  const id = `${levelId}:${mode}:${roomCode || 'global'}:${playerNameLower}`;
+  const now = Date.now();
+
+  const record: LeaderboardEntryRecord = {
+    id,
+    levelId,
+    mode,
+    roomCode,
+    playerName,
+    playerNameLower,
+    heroId,
+    elapsedMs,
+    deaths,
+    stars,
+    members: members.length > 0 ? members : [playerName],
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  const col = await getLeaderboardCollection();
+  if (col) {
+    const existing = await col.findOne({ id });
+    if (!existing) {
+      await col.insertOne(record);
+      return { status: 200, body: { ok: true, improved: true, entry: record } };
+    }
+    if (isBetterRun(elapsedMs, deaths, stars, existing)) {
+      await col.updateOne(
+        { id },
+        {
+          $set: {
+            heroId,
+            elapsedMs,
+            deaths,
+            stars,
+            members: record.members,
+            updatedAt: now,
+          },
+        }
+      );
+      return { status: 200, body: { ok: true, improved: true, entry: { ...existing, ...record, createdAt: existing.createdAt } } };
+    }
+    return { status: 200, body: { ok: true, improved: false, entry: existing } };
+  }
+
+  const mem = getMemoryLeaderboard();
+  const existing = mem.get(id);
+  if (!existing || isBetterRun(elapsedMs, deaths, stars, existing)) {
+    mem.set(id, existing ? { ...record, createdAt: existing.createdAt } : record);
+    if (mem.size > LEADERBOARD_MAX_MEMORY_ENTRIES) {
+      const oldestKey = mem.keys().next().value;
+      if (oldestKey) mem.delete(oldestKey);
+    }
+    return { status: 200, body: { ok: true, improved: true, entry: mem.get(id) } };
+  }
+  return { status: 200, body: { ok: true, improved: false, entry: existing } };
+}
+
+export async function handleGetLeaderboard(params: {
+  levelId?: unknown;
+  scope?: unknown;
+  roomCode?: unknown;
+}): Promise<ApiResult> {
+  const levelId = clampInt(params.levelId, 1, 20, 1);
+  const scope: 'global' | 'room' = params.scope === 'room' ? 'room' : 'global';
+  const roomCode = scope === 'room' ? cleanRoomCode(params.roomCode) : '';
+
+  if (scope === 'room' && !roomCode) {
+    return { status: 200, body: { levelId, scope, roomCode: '', entries: [] } };
+  }
+
+  const col = await getLeaderboardCollection();
+  let rows: LeaderboardEntryRecord[] = [];
+  if (col) {
+    const query = scope === 'room' ? { levelId, roomCode } : { levelId };
+    rows = await col
+      .find(query)
+      .sort({ elapsedMs: 1, deaths: 1, stars: -1, updatedAt: 1 })
+      .limit(20)
+      .toArray();
+  } else {
+    const mem = getMemoryLeaderboard();
+    rows = Array.from(mem.values())
+      .filter((r) => r.levelId === levelId && (scope === 'global' || r.roomCode === roomCode))
+      .sort((a, b) => {
+        if (a.elapsedMs !== b.elapsedMs) return a.elapsedMs - b.elapsedMs;
+        if (a.deaths !== b.deaths) return a.deaths - b.deaths;
+        if (a.stars !== b.stars) return b.stars - a.stars;
+        return a.updatedAt - b.updatedAt;
+      })
+      .slice(0, 20);
+  }
+
+  return {
+    status: 200,
+    body: {
+      levelId,
+      scope,
+      roomCode,
+      entries: rows.map((r) => ({
+        id: r.id,
+        levelId: r.levelId,
+        mode: r.mode,
+        roomCode: r.roomCode,
+        playerName: r.playerName,
+        heroId: r.heroId,
+        elapsedMs: r.elapsedMs,
+        deaths: r.deaths,
+        stars: r.stars,
+        members: r.members,
+        updatedAt: r.updatedAt,
+      })),
+    },
+  };
+}
+

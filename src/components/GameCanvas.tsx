@@ -121,6 +121,7 @@ interface GameCanvasProps {
   paused: boolean;
   renderPaused?: boolean;
   graphicsQuality?: 'high' | 'medium' | 'low';
+  autoFollowCamera?: boolean;
   levelRunId: number;
   bridgeRef: React.MutableRefObject<EngineExternalBridge | null>;
   onHudUpdate: (snapshot: GameplayHudSnapshot) => void;
@@ -232,7 +233,12 @@ interface RuntimeTeamBridge {
   mat: THREE.MeshStandardMaterial;
   border: THREE.Mesh;
   borderMat: THREE.MeshBasicMaterial;
+  timerBar: THREE.Mesh;
+  timerBarMat: THREE.MeshBasicMaterial;
   open: boolean;
+  holdTimer: number;
+  holdDuration: number;
+  synced: boolean;
 }
 
 interface RuntimeTeamPlate {
@@ -362,6 +368,7 @@ export function GameCanvas({
   paused,
   renderPaused = false,
   graphicsQuality = 'high',
+  autoFollowCamera = true,
   levelRunId,
   bridgeRef,
   onHudUpdate,
@@ -389,6 +396,7 @@ export function GameCanvas({
     paused,
     renderPaused,
     graphicsQuality,
+    autoFollowCamera,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -412,6 +420,7 @@ export function GameCanvas({
     paused,
     renderPaused,
     graphicsQuality,
+    autoFollowCamera,
     levelRunId,
     onHudUpdate,
     onLevelComplete,
@@ -508,6 +517,19 @@ export function GameCanvas({
       TWO: THREE.TOUCH.DOLLY_PAN,
     };
     controls.update();
+
+    let manualOrbitActive = false;
+    let lastManualOrbitMs = 0;
+    const onOrbitStart = () => {
+      manualOrbitActive = true;
+      lastManualOrbitMs = performance.now();
+    };
+    const onOrbitEnd = () => {
+      manualOrbitActive = false;
+      lastManualOrbitMs = performance.now();
+    };
+    controls.addEventListener('start', onOrbitStart);
+    controls.addEventListener('end', onOrbitEnd);
 
     // Lighting rig
     const hemiLight = new THREE.HemisphereLight('#85c1ff', '#3d2c22', 1.0);
@@ -1075,6 +1097,18 @@ export function GameCanvas({
           spawnBurst(pad.x, pad.y + 0.5, pad.z, '#34d399', 16, 4.6);
         }
         spawnBurst(exitPortalPos[0], exitPortalPos[1] + 0.65, exitPortalPos[2], '#fde047', 26, 6.0);
+        propsRef.current.onSfx('worldUnlock');
+      } else if (evt.kind === 'coopBridge') {
+        const dur = Math.max(4.5, Math.min(15, Number(evt.value ?? 10)));
+        for (const tb of runtimeTeamBridges) {
+          if (tb.def.id === evt.id || evt.id === 'all') {
+            tb.holdDuration = dur;
+            tb.holdTimer = Math.max(tb.holdTimer, dur);
+            tb.synced = true;
+            tb.open = true;
+            spawnBurst(tb.def.x, tb.def.y + 0.35, tb.def.z, '#34d399', 14, 4.2);
+          }
+        }
         propsRef.current.onSfx('worldUnlock');
       }
     };
@@ -1798,13 +1832,33 @@ export function GameCanvas({
         border.userData.ownsMat = borderMat;
         playGroup.add(border);
 
+        const timerBarMat = new THREE.MeshBasicMaterial({
+          color: '#34d399',
+          transparent: true,
+          opacity: 0.0,
+        });
+        const barAxisX = tb.w >= tb.d;
+        const barLen = barAxisX ? tb.w : tb.d;
+        const timerBar = new THREE.Mesh(
+          new THREE.BoxGeometry(barAxisX ? barLen : 0.14, 0.1, barAxisX ? 0.14 : barLen),
+          timerBarMat
+        );
+        timerBar.position.set(tb.x, tb.y + tb.h * 0.5 + 0.09, tb.z);
+        timerBar.userData.ownsMat = timerBarMat;
+        playGroup.add(timerBar);
+
         runtimeTeamBridges.push({
           def: tb,
           mesh,
           mat,
           border,
           borderMat,
+          timerBar,
+          timerBarMat,
           open: false,
+          holdTimer: 0,
+          holdDuration: 4.5,
+          synced: false,
         });
       }
 
@@ -3310,14 +3364,82 @@ export function GameCanvas({
       teamBridgeOpen = nextBridgeOpen;
       exitDoorOpen = nextDoorOpen;
 
+      // Count distinct active actors holding plates for Dual-Plate Timed Bridge Sync (multiplayer teamwork)
+      const activePlateActors = new Set<string>();
+      for (const tp of runtimeTeamPlates) {
+        if (!tp.held) continue;
+        const d = tp.def;
+        const holdR = d.radius + 0.35;
+        players.forEach((pl, i) => {
+          if (!pl.dead && Math.hypot(pl.x - d.x, pl.z - d.z) < holdR && Math.abs(pl.y - d.y) < 1.1) {
+            activePlateActors.add(`local-${i}`);
+          }
+        });
+        remotePeers.forEach((peer, peerId) => {
+          if (Math.hypot(peer.targetX - d.x, peer.targetZ - d.z) < holdR) {
+            activePlateActors.add(peerId);
+          }
+        });
+      }
+      const dualPlateSynced =
+        propsRef.current.inRoom &&
+        runtimeTeamPlates.filter((p) => p.held).length >= 2 &&
+        activePlateActors.size >= 2;
+
+      let anyBridgeOpen = false;
       for (const tb of runtimeTeamBridges) {
         const controller = runtimeTeamPlates.find((p) => p.def.id === tb.def.controllerPlateId);
-        tb.open = controller ? controller.held : false;
-        tb.mat.opacity = THREE.MathUtils.damp(tb.mat.opacity, tb.open ? 0.88 : 0.14, 10, dt);
-        tb.mat.emissiveIntensity = tb.open ? 0.85 : 0.25;
-        tb.borderMat.color.set(tb.open ? '#34d399' : '#fbbf24');
-        tb.borderMat.opacity = tb.open ? 0.22 : 0.55;
+        const controllerHeld = controller ? controller.held : false;
+
+        if (dualPlateSynced) {
+          if (!tb.synced || tb.holdTimer < 6.0) {
+            tb.synced = true;
+            tb.holdDuration = 10.0;
+            tb.holdTimer = 10.0;
+            spawnBurst(tb.def.x, tb.def.y + 0.4, tb.def.z, '#34d399', 16, 4.5);
+            propsRef.current.onSfx('worldUnlock');
+            propsRef.current.onLocalWorldEvent('coopBridge', tb.def.id, 10.0);
+          } else {
+            tb.holdTimer = Math.max(tb.holdTimer, 10.0);
+          }
+        } else if (controllerHeld) {
+          const minHold = propsRef.current.inRoom ? 4.5 : 4.5;
+          if (!tb.synced) {
+            tb.holdDuration = Math.max(tb.holdDuration, minHold);
+          }
+          tb.holdTimer = Math.max(tb.holdTimer, minHold);
+        } else if (tb.holdTimer > 0) {
+          tb.holdTimer = Math.max(0, tb.holdTimer - dt);
+          if (tb.holdTimer === 0) {
+            tb.synced = false;
+            tb.holdDuration = 4.5;
+          }
+        }
+
+        tb.open = controllerHeld || tb.holdTimer > 0;
+        if (tb.open) anyBridgeOpen = true;
+
+        const timeFrac =
+          tb.holdDuration > 0 ? THREE.MathUtils.clamp(tb.holdTimer / tb.holdDuration, 0, 1) : 0;
+        const expiringSoon = !controllerHeld && tb.holdTimer > 0 && tb.holdTimer < 2.2;
+        const pulse = expiringSoon ? (Math.sin(elapsed * 18) > 0 ? 0.92 : 0.35) : 0.88;
+        tb.mat.opacity = THREE.MathUtils.damp(tb.mat.opacity, tb.open ? pulse : 0.14, 10, dt);
+        tb.mat.emissive.set(tb.synced ? '#10b981' : expiringSoon ? '#f43f5e' : '#0891b2');
+        tb.mat.emissiveIntensity = tb.open ? (tb.synced ? 1.05 : 0.82) : 0.22;
+        tb.borderMat.color.set(tb.synced ? '#34d399' : expiringSoon ? '#fb7185' : tb.open ? '#34d399' : '#fbbf24');
+        tb.borderMat.opacity = tb.open ? 0.28 : 0.55;
+
+        // Physical glowing countdown bar (zero text required!)
+        const showBar = tb.open && !controllerHeld && tb.holdTimer > 0;
+        tb.timerBarMat.opacity = showBar ? 0.92 : tb.synced && tb.open ? 0.65 : 0.0;
+        tb.timerBarMat.color.set(expiringSoon ? '#fb7185' : tb.synced ? '#34d399' : '#38bdf8');
+        if (tb.def.w >= tb.def.d) {
+          tb.timerBar.scale.set(Math.max(0.02, timeFrac), 1, 1);
+        } else {
+          tb.timerBar.scale.set(1, 1, Math.max(0.02, timeFrac));
+        }
       }
+      teamBridgeOpen = nextBridgeOpen || anyBridgeOpen;
 
       // 6b2. Multiplayer Twin Co-op Exit Seal (requires 2 DISTINCT players holding both pads simultaneously; zero text hints)
       if (coopSeal && !coopSeal.unlocked) {
@@ -4123,6 +4245,33 @@ export function GameCanvas({
           const nextDist = THREE.MathUtils.damp(curDist, desiredDist, 2.2, dt);
           tmpCamOff.multiplyScalar(nextDist / curDist);
           camera.position.copy(controls.target).add(tmpCamOff);
+        } else if (
+          propsRef.current.autoFollowCamera &&
+          !manualOrbitActive &&
+          performance.now() - lastManualOrbitMs > 1800 &&
+          curDist > 0.5 &&
+          players[0] &&
+          !players[0].dead
+        ) {
+          // Gentle smart follow: softly align camera behind movement direction without fighting manual drag
+          const speedSq = players[0].vx * players[0].vx + players[0].vz * players[0].vz;
+          if (speedSq > 2.2) {
+            const desiredAngle = Math.atan2(-players[0].vx, -players[0].vz);
+            const curAngle = Math.atan2(tmpCamOff.x, tmpCamOff.z);
+            let diff = desiredAngle - curAngle;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            const step = diff * (1 - Math.exp(-0.55 * dt));
+            const cosS = Math.cos(step);
+            const sinS = Math.sin(step);
+            const rx = tmpCamOff.x * cosS + tmpCamOff.z * sinS;
+            const rz = -tmpCamOff.x * sinS + tmpCamOff.z * cosS;
+            camera.position.set(
+              controls.target.x + rx,
+              controls.target.y + tmpCamOff.y,
+              controls.target.z + rz
+            );
+          }
         }
       }
 
@@ -4201,6 +4350,8 @@ export function GameCanvas({
       renderer.domElement.removeEventListener('pointerup', onPointerUp);
       renderer.domElement.removeEventListener('pointercancel', onPointerCancel);
       resizeObserver.disconnect();
+      controls.removeEventListener('start', onOrbitStart);
+      controls.removeEventListener('end', onOrbitEnd);
       controls.dispose();
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);

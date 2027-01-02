@@ -45,6 +45,7 @@ export interface CampaignSaveData {
     musicVolume?: number;
     sfxVolume?: number;
     graphicsQuality?: GraphicsQuality;
+    autoFollowCamera?: boolean;
     playerName?: string;
     deviceId?: string;
   };
@@ -99,6 +100,7 @@ export function createFreshSave(): CampaignSaveData {
       musicVolume: 0.7,
       sfxVolume: 0.9,
       graphicsQuality: 'high',
+      autoFollowCamera: true,
     },
   };
 }
@@ -236,6 +238,8 @@ function normalizeAndMigrateSave(raw: unknown): CampaignSaveData {
       musicVolume: Number.isFinite(rawMusic) ? Math.max(0, Math.min(1, rawMusic)) : 0.7,
       sfxVolume: Number.isFinite(rawSfx) ? Math.max(0, Math.min(1, rawSfx)) : 0.9,
       graphicsQuality,
+      autoFollowCamera:
+        typeof rawPlayer.autoFollowCamera === 'boolean' ? rawPlayer.autoFollowCamera : true,
       playerName:
         typeof rawPlayer.playerName === 'string' && rawPlayer.playerName.trim().length >= 2
           ? rawPlayer.playerName

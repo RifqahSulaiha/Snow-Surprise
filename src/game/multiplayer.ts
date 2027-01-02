@@ -89,14 +89,30 @@ export interface LevelRestartEvent {
 
 export interface WorldEventMessage {
   senderId: string;
-  kind: 'switch' | 'target' | 'turret' | 'collectible' | 'surprise' | 'block' | 'bossHit' | 'coopUnlock';
+  kind: 'switch' | 'target' | 'turret' | 'collectible' | 'surprise' | 'block' | 'bossHit' | 'coopUnlock' | 'coopBridge';
   id: string;
   value?: number;
+}
+
+export interface LeaderboardEntry {
+  id: string;
+  levelId: number;
+  mode: 'solo' | 'coop';
+  roomCode: string;
+  playerName: string;
+  heroId: HeroId;
+  elapsedMs: number;
+  deaths: number;
+  stars: 1 | 2 | 3;
+  members: string[];
+  updatedAt: number;
 }
 
 export interface MultiplayerCallbacks {
   onRoomUpdate?: (room: RoomSnapshot | null, selfId: string | null) => void;
   onRoomStarted?: (room: RoomSnapshot, levelId: number, runNonce: number) => void;
+  onRoomResumed?: (room: RoomSnapshot) => void;
+  onKicked?: (message: string) => void;
   onRoomError?: (message: string) => void;
   onPasswordRequired?: (info: { roomName: string; roomCode?: string; error: string }) => void;
   onChatMessage?: (msg: ChatMessage) => void;
@@ -162,7 +178,66 @@ const VALID_WORLD_KINDS = new Set([
   'block',
   'bossHit',
   'coopUnlock',
+  'coopBridge',
 ]);
+
+const ROOM_SESSION_KEY = 'snow_surprise_room_session_v1';
+
+interface SavedRoomSession {
+  sessionToken: string;
+  playerId: string;
+  roomCode: string;
+  name: string;
+  heroId: HeroId;
+  savedAt: number;
+}
+
+function saveRoomSession(data: SavedRoomSession): void {
+  try {
+    window.sessionStorage.setItem(ROOM_SESSION_KEY, JSON.stringify(data));
+  } catch {
+    // Ignore storage errors in restricted iframes
+  }
+}
+
+function loadRoomSession(): SavedRoomSession | null {
+  try {
+    const raw = window.sessionStorage.getItem(ROOM_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedRoomSession>;
+    if (
+      !parsed.sessionToken ||
+      !parsed.playerId ||
+      !parsed.roomCode ||
+      typeof parsed.savedAt !== 'number'
+    ) {
+      return null;
+    }
+    // Expire saved session after 2 hours
+    if (Date.now() - parsed.savedAt > 2 * 60 * 60 * 1000) {
+      clearRoomSession();
+      return null;
+    }
+    return {
+      sessionToken: String(parsed.sessionToken),
+      playerId: String(parsed.playerId),
+      roomCode: String(parsed.roomCode),
+      name: String(parsed.name || 'Explorer'),
+      heroId: safeHero(parsed.heroId),
+      savedAt: parsed.savedAt,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function clearRoomSession(): void {
+  try {
+    window.sessionStorage.removeItem(ROOM_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
+}
 
 function safeHero(v: unknown): HeroId {
   return typeof v === 'string' && VALID_HERO_IDS.has(v as HeroId) ? (v as HeroId) : 'lyra';
@@ -435,7 +510,12 @@ export class MultiplayerClient {
     if (!document.hidden) this.sendHeartbeat();
   };
 
-  private handlePageHide = (): void => this.leaveRoom();
+  // Keep sessionToken in sessionStorage on pagehide so a refresh/brief drop can reconnect cleanly.
+  // Server-side stale heartbeat cleanup frees slots automatically if the user never returns.
+  private handlePageHide = (): void => {
+    this.stopPresence();
+    this.unsubscribeCurrentChannel();
+  };
 
   private sendHeartbeat = async (): Promise<void> => {
     const token = this.sessionToken;
@@ -443,7 +523,7 @@ export class MultiplayerClient {
     try {
       const { status } = await this.apiPost({ action: 'heartbeat' });
       if ([401, 403, 404].includes(status) && this.sessionToken === token) {
-        this.leaveRoom();
+        this.clearLocalRoomState();
         this.callbacks.onRoomError?.('You were disconnected from the room. Join again to continue.');
       }
     } catch {
@@ -637,6 +717,15 @@ export class MultiplayerClient {
       this.callbacks.onLevelComplete?.(clampInt(data.levelId, 1, 20, 1));
     });
 
+    ch.bind('member:kicked', (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const data = raw as { targetId?: string };
+      if (data.targetId && data.targetId === this.selfId) {
+        this.clearLocalRoomState();
+        this.callbacks.onKicked?.('You were removed from the room by the host.');
+      }
+    });
+
     // Low-latency peer-to-peer client events (not echoed back to sender)
     ch.bind('client-player-state', (raw: unknown) => {
       if (!raw || typeof raw !== 'object') return;
@@ -782,6 +871,16 @@ export class MultiplayerClient {
       this.selfId = String(data.playerId || '');
       this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
       this.room = data.room as RoomSnapshot;
+      if (this.sessionToken && this.selfId) {
+        saveRoomSession({
+          sessionToken: this.sessionToken,
+          playerId: this.selfId,
+          roomCode: this.room.code,
+          name: this.selfName,
+          heroId: this.selfHero,
+          savedAt: Date.now(),
+        });
+      }
       this.startPresence();
       if (Array.isArray(data.chat)) {
         this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
@@ -845,6 +944,16 @@ export class MultiplayerClient {
       this.selfId = String(data.playerId || '');
       this.sessionToken = typeof data.sessionToken === 'string' ? data.sessionToken : null;
       this.room = data.room as RoomSnapshot;
+      if (this.sessionToken && this.selfId) {
+        saveRoomSession({
+          sessionToken: this.sessionToken,
+          playerId: this.selfId,
+          roomCode: this.room.code,
+          name: this.selfName,
+          heroId: this.selfHero,
+          savedAt: Date.now(),
+        });
+      }
       this.startPresence();
       if (Array.isArray(data.chat)) {
         this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
@@ -863,8 +972,71 @@ export class MultiplayerClient {
     }
   }
 
-  public leaveRoom(): void {
-    const token = this.sessionToken;
+  public async tryResumeRoom(): Promise<boolean> {
+    if (this.room || this.sessionToken) return false;
+    const saved = loadRoomSession();
+    if (!saved) return false;
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/rooms`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${saved.sessionToken}`,
+        },
+        body: JSON.stringify({ action: 'resume' }),
+      });
+      if (!res.ok) {
+        if ([401, 403, 404].includes(res.status)) clearRoomSession();
+        return false;
+      }
+      const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      if (!data.room) {
+        clearRoomSession();
+        return false;
+      }
+      this.connect();
+      this.selfId = String(data.playerId || saved.playerId);
+      this.selfName = saved.name;
+      this.selfHero = saved.heroId;
+      this.sessionToken = saved.sessionToken;
+      this.room = data.room as RoomSnapshot;
+      this.startPresence();
+      if (Array.isArray(data.chat)) {
+        this.callbacks.onChatHistory?.(data.chat as ChatMessage[]);
+      }
+      this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      const chName =
+        typeof data.channelName === 'string' ? data.channelName : roomChannelName(this.room.code);
+      this.subscribeRoomChannel(chName);
+      this.callbacks.onRoomResumed?.(this.room);
+      if (this.room.status === 'playing') {
+        this.callbacks.onRoomStarted?.(this.room, this.room.levelId, this.room.runNonce);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async kickMember(targetId: string): Promise<void> {
+    if (!this.room || !this.sessionToken || !targetId) return;
+    try {
+      const { ok, data } = await this.apiPost({ action: 'kick', targetId });
+      if (!ok) {
+        this.callbacks.onRoomError?.(String(data.error || 'Could not remove player.'));
+        return;
+      }
+      if (data.room) {
+        this.room = data.room as RoomSnapshot;
+        this.callbacks.onRoomUpdate?.(this.room, this.selfId);
+      }
+    } catch {
+      this.callbacks.onRoomError?.('Network error while removing player.');
+    }
+  }
+
+  private clearLocalRoomState(): void {
+    clearRoomSession();
     this.stopPresence();
     this.unsubscribeCurrentChannel();
     this.disableMic();
@@ -873,6 +1045,11 @@ export class MultiplayerClient {
     this.sessionToken = null;
     delete sharedAuthHeaders.Authorization;
     this.callbacks.onRoomUpdate?.(null, this.selfId);
+  }
+
+  public leaveRoom(): void {
+    const token = this.sessionToken;
+    this.clearLocalRoomState();
     if (token) {
       fetch(`${getApiBaseUrl()}/api/rooms`, {
         method: 'POST',
@@ -881,7 +1058,7 @@ export class MultiplayerClient {
           Authorization: `Bearer ${token}`,
         },
         body: JSON.stringify({ action: 'leave' }),
-        keepalive: true, // Must still be delivered when the tab is closing
+        keepalive: true,
       }).catch(() => {});
     }
   }
@@ -949,7 +1126,7 @@ export class MultiplayerClient {
     this.callbacks.onChatMessage?.(optimistic);
     this.triggerClientEvent('client-chat-message', { message: optimistic });
     if (this.sessionToken) {
-      this.apiPost({ action: 'chat', text: cleaned }).catch(() => {});
+      this.apiPost({ action: 'chat', text: cleaned, clientMsgId: optimistic.id }).catch(() => {});
     }
     return true;
   }
@@ -1316,3 +1493,75 @@ function clampInt(value: unknown, min: number, max: number, fallback: number): n
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
 }
+
+export async function fetchLeaderboard(params: {
+  levelId: number;
+  scope: 'global' | 'room';
+  roomCode?: string;
+}): Promise<{ entries: LeaderboardEntry[]; error: string | null }> {
+  const payload = {
+    action: 'leaderboard',
+    levelId: params.levelId,
+    scope: params.scope,
+    roomCode: params.roomCode || '',
+  };
+  const primary = `${getApiBaseUrl()}/api/rooms`;
+  const tryFetch = async (url: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      entries?: LeaderboardEntry[];
+      error?: string;
+    };
+    return { ok: res.ok, status: res.status, data };
+  };
+  try {
+    let result = await tryFetch(primary);
+    if (!result.ok && [401, 404, 405].includes(result.status) && primary !== '/api/rooms') {
+      result = await tryFetch('/api/rooms');
+    }
+    if (!result.ok) {
+      return { entries: [], error: result.data.error || 'Could not load leaderboard.' };
+    }
+    return { entries: Array.isArray(result.data.entries) ? result.data.entries : [], error: null };
+  } catch {
+    return { entries: [], error: 'Unable to reach leaderboard right now.' };
+  }
+}
+
+export async function submitLeaderboardScore(params: {
+  levelId: number;
+  mode: 'solo' | 'coop';
+  roomCode?: string;
+  playerName: string;
+  heroId: HeroId;
+  elapsedMs: number;
+  deaths: number;
+  stars: 1 | 2 | 3;
+  members?: string[];
+}): Promise<{ ok: boolean; improved?: boolean }> {
+  if (!params.playerName || params.playerName.trim().length < 2) return { ok: false };
+  const payload = { action: 'submitScore', ...params };
+  const primary = `${getApiBaseUrl()}/api/rooms`;
+  const post = async (url: string) =>
+    fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  try {
+    let res = await post(primary);
+    if (!res.ok && [401, 404, 405].includes(res.status) && primary !== '/api/rooms') {
+      res = await post('/api/rooms');
+    }
+    if (!res.ok) return { ok: false };
+    const data = (await res.json().catch(() => ({}))) as { ok?: boolean; improved?: boolean };
+    return { ok: Boolean(data.ok), improved: data.improved };
+  } catch {
+    return { ok: false };
+  }
+}
+

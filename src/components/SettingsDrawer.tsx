@@ -1,4 +1,4 @@
-import { Volume2, VolumeX, Sliders, X, Monitor, Keyboard } from 'lucide-react';
+import { Volume2, VolumeX, Sliders, X, Monitor, Keyboard, Video } from 'lucide-react';
 import type { GraphicsQuality } from '../game/save';
 
 interface SettingsDrawerProps {
@@ -12,6 +12,8 @@ interface SettingsDrawerProps {
   onSfxVolumeChange: (v: number) => void;
   graphicsQuality: GraphicsQuality;
   onGraphicsQualityChange: (q: GraphicsQuality) => void;
+  autoFollowCamera: boolean;
+  onToggleAutoFollowCamera: () => void;
 }
 
 const QUALITY_OPTIONS: Array<{ id: GraphicsQuality; label: string; hint: string }> = [
@@ -31,6 +33,8 @@ export function SettingsDrawer({
   onSfxVolumeChange,
   graphicsQuality,
   onGraphicsQualityChange,
+  autoFollowCamera,
+  onToggleAutoFollowCamera,
 }: SettingsDrawerProps) {
   if (!open) return null;
 
@@ -139,6 +143,30 @@ export function SettingsDrawer({
                 );
               })}
             </div>
+          </section>
+
+          {/* Camera Follow */}
+          <section className="space-y-2.5 border-t border-slate-400/15 pt-5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-cyan-200">
+                <Video className="h-3.5 w-3.5" />
+                <span>Smart Follow Camera</span>
+              </div>
+              <button
+                type="button"
+                onClick={onToggleAutoFollowCamera}
+                className={`rounded-lg border px-3 py-1 text-xs font-semibold transition-colors ${
+                  autoFollowCamera
+                    ? 'border-cyan-400/60 bg-cyan-400/20 text-cyan-100'
+                    : 'border-slate-500/40 bg-slate-800/80 text-slate-300'
+                }`}
+              >
+                {autoFollowCamera ? 'On' : 'Manual'}
+              </button>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              Gently rotates behind your hero as you run. Drag anytime to look around freely.
+            </p>
           </section>
 
           {/* Controls Legend */}

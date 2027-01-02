@@ -6,7 +6,9 @@ import {
   handleAuthenticatedRoomAction,
   handleClaimPlayerName,
   handleCreateRoom,
+  handleGetLeaderboard,
   handleJoinRoom,
+  handleSubmitLeaderboard,
   isAllowedOrigin,
   listOpenRooms,
 } from '../lib/server-rooms.js';
@@ -93,6 +95,16 @@ export default async function handler(req: VercelReq, res: ServerResponse): Prom
       }
       if (action === 'claimName') {
         const result = await handleClaimPlayerName(body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      if (action === 'leaderboard') {
+        const result = await handleGetLeaderboard(body);
+        sendJson(res, result.status, result.body);
+        return;
+      }
+      if (action === 'submitScore') {
+        const result = await handleSubmitLeaderboard(body);
         sendJson(res, result.status, result.body);
         return;
       }

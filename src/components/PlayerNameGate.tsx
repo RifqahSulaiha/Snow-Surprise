@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Lock, Snowflake } from 'lucide-react';
+import { getApiBaseUrl } from '../game/multiplayer';
 
 interface PlayerNameGateProps {
   deviceId: string;
@@ -18,6 +19,26 @@ export function PlayerNameGate({ deviceId, onClaimed }: PlayerNameGateProps) {
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  const postClaim = async (url: string, cleaned: string) => {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'claimName',
+        name: cleaned,
+        deviceId,
+      }),
+    });
+    const data = (await res.json().catch(() => ({}))) as {
+      name?: string;
+      error?: string;
+    };
+    return { res, data };
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = cleanNameInput(name).replace(/\s+/g, ' ').trim();
@@ -30,30 +51,34 @@ export function PlayerNameGate({ deviceId, onClaimed }: PlayerNameGateProps) {
     setError(null);
 
     try {
-      const apiBase = ((import.meta.env.VITE_API_URL as string | undefined) || '').trim().replace(/\/+$/, '');
-      const res = await fetch(`${apiBase}/api/rooms`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'claimName',
-          name: cleaned,
-          deviceId,
-        }),
-      });
-      const data = (await res.json().catch(() => ({}))) as {
-        name?: string;
-        error?: string;
-      };
+      const apiBase = getApiBaseUrl();
+      let { res, data } = await postClaim(`${apiBase}/api/rooms`, cleaned);
+
+      // If a separate VITE_API_URL points at an older deployment without claimName, try same-origin.
+      const isMissingClaimRoute =
+        res.status === 404 ||
+        res.status === 405 ||
+        (res.status === 401 && /unauthorized room session/i.test(data.error || ''));
+      if (apiBase && isMissingClaimRoute) {
+        ({ res, data } = await postClaim('/api/rooms', cleaned));
+      }
 
       if (!res.ok) {
-        setError(data.error || 'That name could not be claimed. Please try another.');
+        const stillMissing =
+          res.status === 401 && /unauthorized room session/i.test(data.error || '');
+        setError(
+          stillMissing
+            ? 'The game server is still updating name registration. Please refresh the page and try again.'
+            : data.error || 'That name could not be claimed. Please try another.'
+        );
         setSubmitting(false);
         return;
       }
 
-      const finalName = typeof data.name === 'string' && data.name.trim().length >= 2
-        ? data.name.trim()
-        : cleaned;
+      const finalName =
+        typeof data.name === 'string' && data.name.trim().length >= 2
+          ? data.name.trim()
+          : cleaned;
       onClaimed(finalName);
     } catch {
       setError('Unable to check name availability right now. Please try again.');
